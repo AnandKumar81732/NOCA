@@ -1014,6 +1014,40 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sum(e["event"] == "model_retry" for e in events), retries)
                 self.assertNotIn("private provider body", str(result) + str(events))
 
+    async def test_only_router_response_limit_502_skips_provider_retries(self):
+        from unittest.mock import AsyncMock, patch
+
+        self.settings.limits.model_retries = 2
+        for api, stream in (("chat", False), ("chat", True), ("responses", False)):
+            for oversized in (False, True):
+                with self.subTest(api=api, stream=stream, oversized=oversized):
+                    seen, events = [], []
+                    config = self.settings.model_for("terminal_use").model_copy(update={"api": api, "stream": stream})
+
+                    def provider(request):
+                        seen.append(request)
+                        # Same JSON in both cases. Only the router's header identifies overflow.
+                        return httpx2.Response(
+                            502, headers={"X-NOCA-Router-Error": "response_too_large"} if oversized else {},
+                            json={"error": {"code": "upstream_error", "type": "router_error",
+                                            "message": "private provider body"}},
+                        )
+
+                    with patch("noca_agent.executor.asyncio.sleep", new=AsyncMock()) as sleep:
+                        async with configured_model(config, 60, transport=httpx2.MockTransport(provider)) as model:
+                            result = await execute_step(
+                                step_id="s", instructions="Work", profile="terminal_use", settings=self.settings,
+                                clients=self.clients, workspace=self.root, approval_required=lambda tool, args: False,
+                                model=model, audit=events.append,
+                            )
+                    retries = 0 if oversized else self.settings.limits.model_retries
+                    self.assertEqual(result.error, "model_http_502")
+                    self.assertEqual(result.model_requests, retries + 1)
+                    self.assertEqual(len(seen), retries + 1)
+                    self.assertEqual(sleep.await_count, retries)
+                    self.assertEqual(sum(e["event"] == "model_retry" for e in events), retries)
+                    self.assertNotIn("private provider body", str(result) + str(events))
+
     async def test_continuation_reuses_evidence_without_repeating_action(self):
         calls = 0
 

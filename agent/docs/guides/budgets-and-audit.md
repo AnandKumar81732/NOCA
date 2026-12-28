@@ -80,6 +80,9 @@ planner, assessor, executor, vision and compaction calls. Retried failures are:
 - responses with `finish_reason = "content_filter"`, up to two immediate retries
 
 All of these share one retry limit and time window per logical request.
+The agent skips retries when the NOCA router marks a 502 response with
+`X-NOCA-Router-Error: response_too_large`. The provider's response exceeded
+the router's 50 MiB limit for buffered responses.
 
 | Setting | Default | Meaning |
 |---|---|---|
