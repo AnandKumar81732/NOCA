@@ -97,11 +97,9 @@ inspected images also contain the APT security update for CVE-2026-109518.
 All seven container checks and the source-delivery validator pass on each
 architecture; AMD64 checks ran under emulation on an ARM64 host.
 
-Both architectures use `libexpat1 2.6.1-2ubuntu0.9`. The Dockerfile pins this
-revision in the build and runtime installation steps. Its copyright text is
-unchanged from the previously reviewed `.8` revision. The package inventory,
-notices, and delivered source archives all use `.9`. Unreviewed versions still
-fail the build.
+Both inspected images used `libexpat1 2.6.1-2ubuntu0.9`. Its copyright text
+matched the previously reviewed `.8` revision. The [publishing guide](../../../agent/docs/container-publishing.md)
+records the current build and runtime pin.
 
 The prior 2026-11-05 review recorded the following AOM archive comparison:
 Generated AOM 3.14.1 source archives also have new archive hashes. Comparison

@@ -17,7 +17,7 @@ RUN sh /usr/local/bin/noca-apt-update -y --no-install-recommends \
         python3.12-venv=3.12.3-1ubuntu0.19 \
         libpython3.12-minimal=3.12.3-1ubuntu0.19 \
         libpython3.12-stdlib=3.12.3-1ubuntu0.19 \
-        ca-certificates libexpat1=2.6.1-2ubuntu0.9 python3 python3-venv \
+        ca-certificates libexpat1=2.6.1-2ubuntu0.10 python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/build-venv
 ENV PATH="/opt/build-venv/bin:${PATH}"
@@ -46,7 +46,7 @@ RUN sh /usr/local/bin/noca-apt-update -y --no-install-recommends \
         python3.12-venv=3.12.3-1ubuntu0.19 \
         libpython3.12-minimal=3.12.3-1ubuntu0.19 \
         libpython3.12-stdlib=3.12.3-1ubuntu0.19 \
-        bash ca-certificates libexpat1=2.6.1-2ubuntu0.9 libseccomp2 openssh-client procps python3 python3-pip python3-venv sshpass \
+        bash ca-certificates libexpat1=2.6.1-2ubuntu0.10 libseccomp2 openssh-client procps python3 python3-pip python3-venv sshpass \
     && rm -rf /var/lib/apt/lists/* \
     # Sandbox/SSH terminals may omit /usr/local/bin from PATH. Keep both names
     # on the system PATH using the same interpreter as the installed agent.
