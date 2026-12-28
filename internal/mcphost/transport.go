@@ -98,6 +98,12 @@ func httpTransport(ctx context.Context, registry, name string, s localmcp.Regist
 		if err != nil {
 			return nil, nil, err
 		}
+		// The SDK requires lowercase localhost for HTTP discovery. Normalize
+		// only the transport copy after binding the cache to the registered URL.
+		if u, err := url.Parse(s.URL); err == nil && u.Scheme == "http" && localmcp.IsLocalhost(u.Hostname()) {
+			u.Host = strings.ToLower(u.Host)
+			s.URL = u.String()
+		}
 	}
 	protocol := &atomic.Value{}
 	client := &http.Client{Transport: &credentialTransport{base: http.DefaultTransport, endpoint: s.URL, headers: headers, oauth: handler, protocol: protocol}}
