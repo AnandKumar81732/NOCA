@@ -27,6 +27,19 @@ type value = map[string]any
 
 var credentialStore = credentials.Default
 
+// Go's environment proxy only exempts the lowercase spelling of localhost.
+// Check the actual destination on every request, including redirects.
+var hostHTTPTransport = func() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		if localmcp.IsLocalhost(req.URL.Hostname()) {
+			return nil, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	}
+	return transport
+}()
+
 type ConnectOptions struct {
 	Interactive bool
 	Force       bool
@@ -106,7 +119,7 @@ func httpTransport(ctx context.Context, registry, name string, s localmcp.Regist
 		}
 	}
 	protocol := &atomic.Value{}
-	client := &http.Client{Transport: &credentialTransport{base: http.DefaultTransport, endpoint: s.URL, headers: headers, oauth: handler, protocol: protocol}}
+	client := &http.Client{Transport: &credentialTransport{base: hostHTTPTransport, endpoint: s.URL, headers: headers, oauth: handler, protocol: protocol}}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 || !sameOrigin(req.URL.String(), s.URL) {
 			return relay.Failure("access_denied")
