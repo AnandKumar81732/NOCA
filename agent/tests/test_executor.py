@@ -180,6 +180,70 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 if profile == "computer_use":
                     self.assertTrue(Path(result.observations[0].artifacts[0]).is_file())
 
+    async def test_terminal_truncation_notice_preserves_evidence_without_replay(self):
+        prefix = "✓" * 4096 + "omitted middle" + "x" * 20000
+        tail = "z" * 4000 + "\nfinal error"
+        partial = {"success": True, "return_code": 0, "output": prefix, "output_truncated": True}
+        for args, payload, truncated in (
+            ({"command": "run", "shell_command": "build"}, {**partial, "output_tail": tail}, True),
+            ({"command": "operation", "operation_id": "op"},
+             {"status": "failed", "result": {**partial, "success": False, "return_code": 7, "output_tail": tail}}, True),
+            ({"command": "output"}, partial, True),  # Older controller without a tail.
+            ({"command": "output"}, {**partial, "output_truncated": False}, False),
+            ({"command": "run", "shell_command": "echo ok"}, {"success": True, "return_code": 0, "output": "ok"}, False),
+        ):
+            with self.subTest(args=args):
+                requests, returned = [], []
+
+                def service(request):
+                    requests.append(request)
+                    return httpx2.Response(200, json=payload)
+
+                def model(messages, info):
+                    returned.extend(p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart))
+                    if not returned:
+                        return ModelResponse(parts=[ToolCallPart("terminal", args, "cmd")])
+                    return self.finish(messages)
+
+                async with ServiceClients(self.settings, transport=httpx2.MockTransport(service)) as self.clients:
+                    result = await self.run_step(model)
+                self.assertEqual(result.status, "completed", result.error)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(result.observations[0].result, payload)
+                if truncated:
+                    expected = deepcopy(payload)
+                    expected.get("result", expected)["output"] = prefix[:4096]
+                    self.assertEqual(returned[0]["result"], expected)
+                    self.assertNotIn("omitted middle", str(returned))
+                    self.assertIn("read-only", returned[0]["notice"])
+                    self.assertIn("Do not repeat actions", returned[0]["notice"])
+                else:
+                    self.assertEqual(returned[0]["result"], payload)
+                    self.assertNotIn("notice", returned[0])
+
+    async def test_oversize_guidance_only_for_terminal_file_read_413(self):
+        for command, status in (("read_file", 413), ("read_file", 404), ("exists", 413)):
+            with self.subTest(command=command, status=status):
+                requests, feedback = [], []
+
+                def service(request):
+                    requests.append(request)
+                    return httpx2.Response(status, json={"detail": "private diagnostic"})
+
+                def model(messages, info):
+                    feedback.extend(str(p.content) for m in messages for p in m.parts if isinstance(p, RetryPromptPart))
+                    if not feedback:
+                        return ModelResponse(parts=[ToolCallPart("terminal", {"command": command, "path": "log"}, "read")])
+                    return self.finish(messages)
+
+                async with ServiceClients(self.settings, transport=httpx2.MockTransport(service)) as self.clients:
+                    result = await self.run_step(model)
+                self.assertEqual(result.status, "completed", result.error)
+                self.assertEqual(len(requests), 1)
+                self.assertIn(f"service_http_{status}", feedback[0])
+                self.assertNotIn("private", feedback[0])
+                self.assertEqual("targeted read-only check" in feedback[0], command == "read_file" and status == 413)
+
     async def test_evidence_retry_identifies_exact_ids_without_accepting_prose(self):
         calls = 0
 

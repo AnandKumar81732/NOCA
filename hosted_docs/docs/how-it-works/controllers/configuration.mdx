@@ -131,6 +131,6 @@ The source TOML is `terminal_controller/config/config.toml`. Supported environme
 Request behavior also limits how configuration applies:
 
 - Shell selection is fixed by platform: Bash on Linux/macOS and PowerShell on Windows.
-- Command requests default to 300 seconds. The execution timer starts after command-lock acquisition and submission, excluding queue waiting.
+- Command requests default to 300 seconds. The timer covers submission and execution. It excludes waiting for the command lock and preparing the shell and working directory.
 - The operation registry has no enforced active-count bound; limit submitted concurrency at the client.
 - File requests default to UTF-8. Only a null request encoding selects the configured service encoding.
