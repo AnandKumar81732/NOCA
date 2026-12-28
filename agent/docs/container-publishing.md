@@ -36,11 +36,11 @@ supplied for Ubuntu 24.04; this record does not create or close an approval.
 The image's `/opt/nvidia/ubuntu-base-image/` files identify its package versions
 and build. Those metadata files alone are not source delivery.
 
-Expat is pinned to `libexpat1=2.6.1-2ubuntu0.9` in both the build and runtime
-APT installation steps. The same exact revision is recorded in the license
-registry and source plan for AMD64 and ARM64. A mirror must provide that revision
-for the build to proceed. Matching sources and distribution patches are delivered
-inside each final image.
+The build and runtime stages pin `libexpat1=2.6.1-2ubuntu0.10` on AMD64 and
+ARM64. The license registry and source plan use the same revision. The copyright
+files in both Ubuntu packages and the source package's `debian/copyright` match
+the retained text for `2.6.1-2ubuntu0.9` byte for byte. Each final image includes
+the matching sources and distribution patches.
 
 The package registry and source plan include Ubuntu's Python
 `3.12.3-1ubuntu0.19` and setuptools `68.1.2-2ubuntu1.3` security updates.
