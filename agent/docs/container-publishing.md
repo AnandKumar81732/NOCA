@@ -48,6 +48,10 @@ Their source packaging `debian/copyright` files were compared byte-for-byte
 with the previous revisions and are unchanged; the existing license-text
 hashes remain valid. Exact installed-package matching remains enforced.
 
+Both stages pin `libsqlite3-0=3.45.1-1ubuntu2.15` on AMD64 and ARM64.
+The [SQLite review](../compliance/SQLITE_UPDATE.md) records the binary and
+source checksums and the comparison with the previous copyright text.
+
 The registry and source plan use Ubuntu `krb5` revision `1.20.1-6ubuntu2.13`
 for `libgssapi-krb5-2`, `libk5crypto3`, `libkrb5-3` and `libkrb5support0`.
 The copyright files from all four packages on AMD64 and ARM64 and the

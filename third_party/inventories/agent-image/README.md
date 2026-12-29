@@ -1,8 +1,11 @@
 # Agent image layer additions
 
-This collection covers the current Linux AMD64 and ARM64 agent builds above
-the approved NVIDIA-managed Ubuntu 24.04 base. It excludes historical images,
-unchanged base-package rows, and optional source-lock runtime claims.
+This collection records the Linux AMD64 and ARM64 images inspected on
+2026-12-07 above the approved NVIDIA-managed Ubuntu 24.04 base. It excludes
+unchanged base-package rows and optional source-lock runtime claims.
+For current package versions, including SQLite, Expat and dnspython, see
+the [build registry](../../../agent/compliance/licenses.json) and
+[source plan](../../../agent/compliance/source-plan.json).
 
 ## Base and scope
 
@@ -58,7 +61,7 @@ below records additions to the base image and their license and source evidence.
 | [NATIVE_COMPONENTS.csv](NATIVE_COMPONENTS.csv) | The 19 reviewed native source components incorporated into installed wheels, their licenses, source paths, and supporting evidence. |
 | [SOURCE_REFERENCES.json](SOURCE_REFERENCES.json) | The primary source identities, in-container delivery paths and hashes, with separate upstream ingestion URLs. |
 | [SOURCE_INDEX.json](SOURCE_INDEX.json) | Actual source archive paths and hashes from the inspected build, including base supplements and Rust source closure. Source-only closure entries do not prove runtime presence. |
-| [Shared Python notices](../../licenses/python/), [Ubuntu notices](../../licenses/ubuntu/), and [common terms](../../licenses/common/ubuntu/) | Unmodified license, copyright, author, and notice files copied from the current images. Identical platform copies share one file; original image paths and platform evidence remain in the JSON records. |
+| [Shared Python notices](../../licenses/python/), [Ubuntu notices](../../licenses/ubuntu/), and [common terms](../../licenses/common/ubuntu/) | Unmodified license, copyright, author, and notice files copied from the inspected images. Identical platform copies share one file. The JSON records retain original image paths and platform evidence. |
 | [fastmcp-slim](../../licenses/python/fastmcp-slim@4.1.6/) and [logfire-api](../../licenses/python/logfire-api@5.4.0/) | Exact upstream license supplements. |
 
 [The license registry](../../../agent/compliance/licenses.json) defines 22
