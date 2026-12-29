@@ -1001,7 +1001,10 @@ func (r *Runtime) buildSandboxImage(ctx context.Context, packagePath string, env
 		return "", fmt.Errorf("hash sandbox build context: %w", err)
 	}
 	image := "localhost/noca/agent:" + hash
-	cmd := exec.CommandContext(ctx, "docker", "build", "--tag", image, "--file", filepath.Join(packagePath, "Dockerfile"), packagePath)
+	// Provenance attestations give every build a new ID. Concurrent creates
+	// then move the shared tag and the containerd image store deletes the
+	// untagged image before OpenShell starts it.
+	cmd := exec.CommandContext(ctx, "docker", "build", "--provenance=false", "--tag", image, "--file", filepath.Join(packagePath, "Dockerfile"), packagePath)
 	cmd.Env = os.Environ()
 	for key, value := range env {
 		cmd.Env = append(cmd.Env, key+"="+value)
