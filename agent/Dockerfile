@@ -12,6 +12,7 @@ RUN mkdir -p /opt/noca \
 
 FROM base AS build
 RUN sh /usr/local/bin/noca-apt-update -y --no-install-recommends \
+        libsqlite3-0=3.45.1-1ubuntu2.15 \
         python3.12=3.12.3-1ubuntu0.19 \
         python3.12-minimal=3.12.3-1ubuntu0.19 \
         python3.12-venv=3.12.3-1ubuntu0.19 \
@@ -41,6 +42,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NOCA_AGENT_STATE_DIR=/var/lib/noca \
     SHELL=/bin/bash
 RUN sh /usr/local/bin/noca-apt-update -y --no-install-recommends \
+        libsqlite3-0=3.45.1-1ubuntu2.15 \
         python3.12=3.12.3-1ubuntu0.19 \
         python3.12-minimal=3.12.3-1ubuntu0.19 \
         python3.12-venv=3.12.3-1ubuntu0.19 \
