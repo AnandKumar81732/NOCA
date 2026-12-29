@@ -120,6 +120,12 @@ Tool failures are handled by what the tool could have changed.
   a possible side effect, the step ends with `uncertain_call_id` and the agent
   reconciles the target's state before continuing.
 - Calls rejected before they are sent are never marked uncertain.
+- When the browser controller explicitly confirms a missing element, no
+  copyable text or an invalid option index before the requested action ran,
+  the executor skips the remaining calls in that prediction. The model can
+  correct its request in the same session under the usual approval and retry
+  limits. The client never resends the request automatically. A bare 404 or
+  422 from an older controller still leaves a mutating call uncertain.
 
 `tool_retries` (default 3) caps consecutive corrections per tool. When they run out,
 the step fails with the last read-tool failure code (for example

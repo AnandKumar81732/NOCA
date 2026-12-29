@@ -507,6 +507,123 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                             approval_decisions={"protected": approved, "sibling": True},
                         )
 
+    def use_browser_form(self):
+        def service(request):
+            self.requests.append(request)
+            if request.url.path == "/interaction/input_text" and json.loads(request.content)["index"] == 99:
+                return httpx2.Response(404, headers={"X-NOCA-Browser-Rejection": "element_not_found"},
+                                       json={"detail": "private diagnostic"})
+            if request.url.path == "/interaction/copy_element_text":
+                return httpx2.Response(422, headers={"X-NOCA-Browser-Rejection": "no_copyable_text"},
+                                       json={"detail": "private diagnostic"})
+            if request.url.path == "/interaction/paste_text":
+                return httpx2.Response(500, json={"detail": "paste failed after click"})
+            return httpx2.Response(200, json={"result": "ok"})
+
+        self.clients = ServiceClients(self.settings, transport=httpx2.MockTransport(service),
+                                      browser_session_id="form-session")
+        self.addAsyncCleanup(self.clients.aclose)
+
+    async def test_rejected_input_skips_queued_submit_until_model_corrects_it(self):
+        self.use_browser_form()
+        turns = iter([
+            [ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+             ToolCallPart("browser", {"command": "click", "index": 5}, "queued-save")],
+            [ToolCallPart("browser", {"command": "state"}, "refresh")],
+            [ToolCallPart("browser", {"command": "input", "index": 3, "text": "Taylor"}, "corrected"),
+             ToolCallPart("browser", {"command": "click", "index": 5}, "save")],
+        ])
+
+        def model(messages, info):
+            calls = next(turns, None)
+            return ModelResponse(parts=calls) if calls else self.finish(messages)
+
+        result = await self.run_step(model, profile="browser_use")
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(result.browser_session_id, "form-session")
+        self.assertEqual([r.url.path for r in self.requests], [
+            "/interaction/input_text", "/state/get_current_state",
+            "/interaction/input_text", "/interaction/click_element"])
+        self.assertEqual([o.call_id for o in result.observations], ["refresh", "corrected", "save"])
+        self.assertEqual(result.output.evidence, [o.id for o in result.observations])
+        parts = [p for m in result.history for p in m.parts]
+        self.assertEqual([p.tool_call_id for p in parts if isinstance(p, RetryPromptPart)], ["stale"])
+        skipped = next(p for p in parts if isinstance(p, ToolReturnPart) and p.tool_call_id == "queued-save")
+        self.assertIn("Not executed", str(skipped.content))
+        self.assertNotIn("private diagnostic", str(result.history))
+
+    async def test_missing_option_index_blocks_queued_save_before_http(self):
+        self.use_browser_form()
+        calls = [ToolCallPart("browser", {"command": "select_dropdown", "index": 3, "text": "Ave"}, "missing"),
+                 ToolCallPart("browser", {"command": "click", "index": 5}, "queued-save")]
+        result = await self.run_step(lambda *_: ModelResponse(parts=calls), profile="browser_use", request_budget=1)
+        self.assertEqual(result.error, "model_request_budget_exhausted")
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(result.observations, [])
+
+    async def test_new_prediction_can_still_have_an_uncertain_action(self):
+        self.use_browser_form()
+        turns = iter([
+            ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+            ToolCallPart("browser", {"command": "input", "index": 3, "text": "Taylor"}, "corrected"),
+            ToolCallPart("browser", {"command": "paste", "index": 4}, "paste"),
+        ])
+        result = await self.run_step(lambda *_: ModelResponse(parts=[next(turns)]), profile="browser_use")
+        self.assertEqual((result.error, result.uncertain_call_id), ("service_http_500", "paste"))
+        self.assertEqual([o.call_id for o in result.observations], ["corrected"])
+
+    async def test_rejected_copy_skips_approved_paste_and_requests_fresh_approval(self):
+        self.use_browser_form()
+        calls = [ToolCallPart("browser", {"command": "copy_text", "index": 3}, "copy"),
+                 ToolCallPart("browser", {"command": "paste", "index": 4}, "paste")]
+        pending = await self.run_step(lambda *_: ModelResponse(parts=calls), profile="browser_use",
+                                      approval_required=lambda *_: True)
+        self.assertEqual(pending.status, "awaiting_input", pending.error)
+        self.assertEqual(self.requests, [])
+        corrected = ToolCallPart("browser", {"command": "copy_text", "index": 5}, "new-copy")
+        resumed = await self.run_step(
+            lambda *_: ModelResponse(parts=[corrected]), profile="browser_use",
+            approval_required=lambda *_: True, history=pending.history,
+            approval_request=pending.human_request, approval_decisions={"copy": True, "paste": True})
+        self.assertEqual(resumed.status, "awaiting_input", resumed.error)
+        self.assertIsNone(resumed.uncertain_call_id)
+        self.assertEqual([r.url.path for r in self.requests], ["/interaction/copy_element_text"])
+        self.assertEqual(resumed.observations, [])
+        self.assertEqual([a["call_id"] for a in resumed.human_request.approvals], ["new-copy"])
+
+    async def test_browser_rejection_obeys_tool_retry_limit_without_uncertainty(self):
+        self.use_browser_form()
+        self.settings.limits.tool_retries = 1
+
+        def model(messages, info):
+            return ModelResponse(parts=[
+                ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+                ToolCallPart("browser", {"command": "click", "index": 5}, "save")])
+
+        result = await self.run_step(model, profile="browser_use", request_budget=4)
+        self.assertEqual(result.error, "tool_retries_exhausted")
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(result.observations, [])
+        self.assertEqual([r.url.path for r in self.requests], ["/interaction/input_text"] * 2)
+
+    async def test_cancel_after_browser_rejection_leaves_no_uncertain_action(self):
+        self.use_browser_form()
+        cancel = asyncio.Event()
+
+        async def stop(response):
+            cancel.set()
+
+        self.clients.http.event_hooks["response"].append(stop)
+        calls = [ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+                 ToolCallPart("browser", {"command": "click", "index": 5}, "save")]
+        result = await self.run_step(lambda *_: ModelResponse(parts=calls), profile="browser_use", cancel=cancel)
+        self.assertEqual(result.status, "interrupted", result.error)
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(result.observations, [])
+        self.assertEqual([r.url.path for r in self.requests], ["/interaction/input_text"])
+
     async def test_approval_rejects_mismatched_requests_and_decisions_before_execution(self):
         request, history = await self.pending_approval(
             [ToolCallPart("terminal", {"command": "run", "shell_command": "deploy"}, "protected")]
