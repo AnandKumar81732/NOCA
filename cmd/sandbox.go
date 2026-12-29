@@ -677,7 +677,7 @@ func validateSandboxCreateFlags(flags sandboxCreateFlags) error {
 
 func createManagedSandbox(ctx context.Context, output io.Writer, flags sandboxCreateFlags, pullPolicy sandboxpkg.PullPolicy, aws bool) (sandbox.View, error) {
 	var view sandbox.View
-	err := withGatewayMutation(ctx, func() error {
+	err := withGatewayUse(ctx, func() error {
 		manager, err := newSandboxLifecycleManager(output)
 		if err != nil {
 			return err
