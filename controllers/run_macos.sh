@@ -15,7 +15,42 @@ export NOCA_SERVICE_AUTH_TOKEN_FILE="${NOCA_SERVICE_AUTH_TOKEN_FILE:-$ROOT/servi
 export NOCA_SERVICE_TLS_CERT_FILE="${NOCA_SERVICE_TLS_CERT_FILE:-$ROOT/service-tls/server-cert.pem}"
 export NOCA_SERVICE_TLS_KEY_FILE="${NOCA_SERVICE_TLS_KEY_FILE:-$ROOT/service-tls/server-key.pem}"
 CA_FILE="${NOCA_SERVICE_TLS_CA_FILE:-$ROOT/service-tls/ca.pem}"
-HEALTH_HOST="${NOCA_SERVICE_HEALTH_HOST:-localhost}"
+
+# Compare bare addresses, but bracket IPv6 exactly once in every curl URL.
+# Keep the listener environment passed to launchd unchanged.
+comparison_host() {
+    printf '%s\n' "$1" | awk '{gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print tolower($0)}'
+}
+
+listener_matches() {
+    local host="$1" target="$2"
+    [[ -n "$host" && -n "$target" ]] || return 1
+    [[ "$host" == "$target" ]] && return 0
+    # A wildcard covers its own address family. Don't assume a dual-stack socket.
+    case "$host" in
+        0.0.0.0) [[ "$target" != *:* ]] ;;
+        ::) [[ "$target" == *:* || "$target" == localhost ]] ;;
+        127.0.0.1|::1) [[ "$target" == localhost ]] ;;
+        localhost) [[ "$target" == 127.0.0.1 || "$target" == ::1 ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+health_target="$(comparison_host "${NOCA_SERVICE_HEALTH_HOST:-localhost}")"
+if [[ "$health_target" == \[*:*\] ]]; then
+    health_target="${health_target:1:${#health_target}-2}"
+fi
+# The bundle adds its own ports. IPv6 literals contain at least two colons.
+if [[ "$ACTION" != stop && ( -z "$health_target" || "$health_target" == *'['* || "$health_target" == *']'* ||
+                            ( "$health_target" == *:* && "$health_target" != *:*:* ) ) ]]; then
+    echo "NOCA_SERVICE_HEALTH_HOST must be a hostname or IP address without a port." >&2
+    exit 2
+fi
+HEALTH_HOST="$health_target"
+if [[ "$health_target" == *:* ]]; then
+    HEALTH_HOST="[$health_target]"
+fi
+
 if [[ "$ACTION" == start ]]; then
     # Bundle lifecycle checks use fixed ports. Validate before touching running services.
     if [[ "${BROWSER_PORT-8001}" != 8001 || "${TERMINAL_PORT-8002}" != 8002 ]]; then
@@ -23,18 +58,13 @@ if [[ "$ACTION" == start ]]; then
         exit 2
     fi
     export TERMINAL_PORT=8002
-    # Compare DNS names case-insensitively and match the launchers' whitespace
-    # handling without changing the values passed to launchd.
-    comparison_host() {
-        printf '%s\n' "$1" | awk '{gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print tolower($0)}'
-    }
-    health_target="$(comparison_host "$HEALTH_HOST")"
-    for variable in BROWSER_HOST TERMINAL_HOST; do
+    for variable in BROWSER_HOST TERMINAL_HOST COMPUTER_INTERACTION_HOST; do
         host="$(comparison_host "${!variable-0.0.0.0}")"
-        case "$host/$health_target" in
-            0.0.0.0/*|::/localhost|127.0.0.1/localhost|::1/localhost|localhost/127.0.0.1|localhost/'[::1]') continue ;;
-        esac
-        if [[ -z "$host" || ( "$host" != "$health_target" && "[$host]" != "$health_target" ) ]]; then
+        # The computer controller falls back to the default on a blank override.
+        if [[ "$variable" == COMPUTER_INTERACTION_HOST && -z "$host" ]]; then
+            host=0.0.0.0
+        fi
+        if ! listener_matches "$host" "$health_target"; then
             echo "$variable must be reachable at NOCA_SERVICE_HEALTH_HOST ($HEALTH_HOST). Run individual controllers for separate hosts." >&2
             exit 2
         fi

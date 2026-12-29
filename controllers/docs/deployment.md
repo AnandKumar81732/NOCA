@@ -188,8 +188,11 @@ shell environment. The runner forwards browser, NOCA, and computer-listener
 settings along with `TERMINAL_HOST` and the fixed `TERMINAL_PORT=8002`.
 All three services must be reachable at `NOCA_SERVICE_HEALTH_HOST`. For local
 clients, use `127.0.0.1` or `::1` with the default `localhost` health target.
-For a specific network address, use the same health target and a certificate
-covering it. Stop and then start the bundle after changing a listener because
+An explicit IP target must match each listener's address family. The
+`0.0.0.0` wildcard covers IPv4 and `::` covers IPv6. For IPv6 loopback, set
+`COMPUTER_INTERACTION_HOST`, `BROWSER_HOST` and `TERMINAL_HOST` to `::1`.
+The health target accepts either `::1` or `[::1]`. The certificate must
+cover the chosen target. Stop and then start the bundle after changing a listener because
 `start` reuses healthy jobs. Job definitions are `logs/<controller>.plist`, with launcher
 stdout/stderr in `logs/<controller>.stdout.log` and service PID files alongside.
 
