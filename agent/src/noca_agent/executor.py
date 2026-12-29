@@ -47,7 +47,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.capabilities import ProcessHistory
-from pydantic_ai.exceptions import (IncompleteToolCall, ModelAPIError, ModelHTTPError, ToolRetryError,
+from pydantic_ai.exceptions import (IncompleteToolCall, ModelAPIError, ModelHTTPError, ToolFailed, ToolRetryError,
                                    UnexpectedModelBehavior)
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
@@ -60,7 +60,7 @@ from .skill_library import assigned_instructions, deferred_capabilities, skills_
 from .model_compat import CompactActionSchema, FlatActionSchema, needs_flat_actions
 from .compaction import (CompactionError, ExecutorCompaction, archive_lineage, as_plain_conversation, read_archive,
                          referenced_archives)
-from .clients import ServiceClients, ServiceError, model_headers, tls_context
+from .clients import INDEXED_BROWSER_ACTIONS, ServiceClients, ServiceError, model_headers, tls_context
 from .compatibility import compatibility
 from .config import ModelSettings, Settings
 from .mcp import MCPConnectionError, mcp_tools, server_summary
@@ -438,10 +438,12 @@ class _RunHooks(AuditHooks):
         self.operation_ids: set[str] = set()
         self.approval_required = approval_required
         self.approval_pending = False
+        self.browser_rejected = False
         self.on_request = on_request
 
     async def after_model_request(self, ctx, *, request_context, response):
         self.approval_pending = False
+        self.browser_rejected = False
         return await super().after_model_request(ctx, request_context=request_context, response=response)
 
     async def before_output_validate(self, ctx, *, output_context, output):
@@ -525,6 +527,11 @@ class _RunHooks(AuditHooks):
             raise UsageLimitExceeded("Model request allocation exhausted")
         if self.approval_pending:
             raise ApprovalRequired()
+        if self.browser_rejected:
+            # A queued submit or paste may depend on the rejected action. Skip
+            # the rest of this prediction without generating evidence or retries.
+            raise ToolFailed("Not executed because an earlier browser action was rejected. "
+                             "Check the current state before continuing.")
         # The SDK runs this hook inside wrap_tool_execute. Only mark the call
         # in flight after cancellation and approval checks pass.
         self.in_flight = {"call_id": call.tool_call_id,
@@ -535,6 +542,10 @@ class _RunHooks(AuditHooks):
         try:
             return await handler(args)
         except ToolRetryError:
+            # Both a local missing argument and a marked controller refusal
+            # invalidate dependent calls that were proposed in the same turn.
+            if call.tool_name == "browser" and args.get("command") in INDEXED_BROWSER_ACTIONS:
+                self.browser_rejected = True
             # ModelRetry rejects a call before dispatch; nothing remains to reconcile.
             self.in_flight, self.last_tool_error = None, None
             raise

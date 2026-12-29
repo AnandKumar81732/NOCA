@@ -204,10 +204,14 @@ DOM entry through `get_dom_element_by_index()`. Missing elements produce explici
 404 results. There is no retained observation ID or epoch check binding a later
 index to a previous state response.
 
-Text input dispatches `TypeTextEvent`. Dropdown selection first requests options,
-accepts dictionary or JSON-string representations, resolves the requested string
-index to its text, and dispatches `SelectDropdownOptionEvent(text=...)`. Invalid
-options or missing indices produce 422 results. `scroll()` dispatches vertical
+Text input dispatches `TypeTextEvent`. Dropdown selection rejects nonnumeric
+labels before the options lookup, which may click or focus an ARIA combobox.
+For an ASCII decimal index it requests options, accepts dictionary or JSON-string
+representations, resolves the index to its text, and dispatches
+`SelectDropdownOptionEvent(text=...)`. Invalid options or missing indices
+produce 422 results. After lookup, only a well-formed list from a direct native
+select can establish a [correctable index error](browser.md#correctable-interaction-errors).
+`scroll()` dispatches vertical
 then horizontal `ScrollEvent`s; it uses the supplied signed values and the
 `scroll_y or 500` fallback. Explicit zero/null values are not a general no-op
 contract: zero vertical input selects the fallback, and null can fail the
