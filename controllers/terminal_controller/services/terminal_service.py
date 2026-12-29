@@ -35,8 +35,15 @@ class _CommandOutput:
         self.data = bytearray()
         self.tail = None
         self.trailing_cr = False
+        self.decoder = None
 
-    def _append(self, chunk: bytes) -> None:
+    def _append(self, chunk: bytes, *, final: bool = False) -> None:
+        # A command may emit arbitrary bytes. Count replacement characters in
+        # the output budget and carry incomplete UTF-8 sequences across reads.
+        if self.decoder is None and not chunk.isascii():
+            self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        if self.decoder is not None:
+            chunk = self.decoder.decode(chunk, final=final).encode("utf-8")
         if not chunk:
             return
         if self.trailing_cr and chunk.startswith(b"\n"):
@@ -85,7 +92,7 @@ class _CommandOutput:
         return None
 
     def finish(self) -> tuple[str, Optional[str]]:
-        self._append(self.pending)  # Shell exit without a marker.
+        self._append(self.pending, final=True)  # Flush incomplete UTF-8 even after a marker.
         end = self.tail if self.tail is not None else self.data
         if end.endswith(b"\n"):
             end.pop()

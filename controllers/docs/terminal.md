@@ -85,7 +85,9 @@ A successful HTTP request can contain a failed command. Check `success`,
 tracked directory.
 
 Each command returns up to **1 MiB (1,048,576 bytes)** of combined stdout
-and stderr, measured in UTF-8 after line-ending normalization. If it fits,
+and stderr. The controller normalizes line endings and replaces invalid UTF-8
+sequences with the Unicode replacement character (U+FFFD) before counting
+bytes. These replacements leave the command's exit status unchanged. If the text fits,
 `output` contains all the text, `output_tail` is null, and `output_truncated`
 is `false`.
 

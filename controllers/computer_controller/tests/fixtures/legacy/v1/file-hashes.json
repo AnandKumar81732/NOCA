@@ -65,6 +65,6 @@
   "terminal_controller/models/schemas.py": "c0cf11e3023a4b797b1326176a29fd92dadbf34606f328cd01fc2d0d7cbc5772",
   "terminal_controller/run_server.py": "9b6cc26471ca87e82b71c526346ca16433e693b6593cff731c1636810acb2be0",
   "terminal_controller/services/__init__.py": "36fb8c67b780fa13e872ecd347da2175a10f4e07af49ffea726c065f92687b83",
-  "terminal_controller/services/terminal_service.py": "f3fe88ede6d0aa3de56cf89bb5501e41f984896e336665765c40d46324b33a6e",
+  "terminal_controller/services/terminal_service.py": "5fd622d47374e5b316f58b80ca11d8562c3bc9116340421e93838573659406f1",
   "terminal_controller/utils/__init__.py": "cffa393cb9c65eaf0ba864e715d9cf2a84571bdaabd0b173f894afec31026ac3"
 }

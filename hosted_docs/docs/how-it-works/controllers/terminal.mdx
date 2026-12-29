@@ -88,7 +88,9 @@ The async admission response contains:
 
 Output is text assembled from lines joined with `\n`. An unterminated final output line is retained, but original line endings are not. There is no separate stderr stream or interactive pseudo-terminal (PTY); commands that require terminal editors or interactive input do not fit this request/completion protocol.
 
-Each command returns up to **1 MiB (1,048,576 bytes)** of combined stdout and stderr after newline normalization. If the text fits, `output` contains the complete text and `output_tail` is null. For larger results, `output` holds the beginning and `output_tail` holds up to 4,096 UTF-8 bytes from the end, including any final errors that fit. Both parts share the 1 MiB limit and preserve complete characters. The controller sets `output_truncated` to `true` when it omits the middle. It reads through the completion marker to preserve exit status and shell state.
+Each command returns up to **1 MiB (1,048,576 bytes)** of combined stdout and stderr. The controller normalizes line endings and replaces invalid UTF-8 sequences with the Unicode replacement character (U+FFFD) before counting bytes. These replacements leave the command's exit status unchanged.
+
+If the text fits, `output` contains the complete text and `output_tail` is null. For larger results, `output` holds the beginning and `output_tail` holds up to 4,096 UTF-8 bytes from the end, including any final errors that fit. Both parts share the 1 MiB limit and preserve complete characters. The controller sets `output_truncated` to `true` when it omits the middle. It reads through the completion marker to preserve exit status and shell state.
 
 For a truncated result, the NOCA agent shows the model the first 4,096 characters of `output` plus `output_tail`. The saved observation keeps the entire controller result. Either view can omit a matching entry. Use a targeted read-only check before concluding that an entry is missing.
 

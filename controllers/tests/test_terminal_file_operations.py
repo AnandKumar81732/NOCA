@@ -162,6 +162,21 @@ class TerminalCaptureTests(unittest.TestCase):
                 self.assertEqual(capture.finish(), ("café\n\n✓\nnext", None))
 
     @mock.patch.object(terminal_service, "OUTPUT_LIMIT", 12)
+    @mock.patch.object(terminal_service, "TAIL_LIMIT", 4)
+    def test_invalid_utf8_counts_replacement_bytes_before_truncation(self):
+        for raw, expected in (
+            (b"\xe2\x82\xac\xff\x80\xe2\x82", ("€\ufffd\ufffd\ufffd", None)),
+            (b"\xffabcdefg\x80", ("\ufffdabcde", "g\ufffd")),
+            (b"\xff" + b"x" * 100 + b"\x80!", ("\ufffdxxxxx", "\ufffd!")),
+        ):
+            # Split even valid characters and incomplete sequences across pipe reads.
+            capture = terminal_service._CommandOutput("DONE")
+            for byte in raw + b"DONE0 /tmp\n":
+                completion = capture.feed(bytes([byte]))
+            self.assertEqual(completion, (0, "/tmp"))
+            self.assertEqual(capture.finish(), expected)
+
+    @mock.patch.object(terminal_service, "OUTPUT_LIMIT", 12)
     @mock.patch.object(terminal_service, "TAIL_LIMIT", 5)
     def test_preserves_last_diagnostic_without_splitting_utf8(self):
         for middle in ("", "noise" * 2048):
@@ -176,6 +191,39 @@ class TerminalCaptureTests(unittest.TestCase):
 
 
 class TerminalCommandStatusTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "uses Bash printf to emit raw bytes")
+    @mock.patch.object(terminal_service, "OUTPUT_LIMIT", 12)
+    @mock.patch.object(terminal_service, "TAIL_LIMIT", 4)
+    def test_invalid_utf8_preserves_status_and_updates_latest_output(self):
+        async def exercise():
+            service = TerminalService()
+            self.addCleanup(service._close_session)
+            await service.run_command("saved=kept; echo stale")
+            with self.subTest(mode="async"):
+                operation_id = await service.start_async_command(
+                    r"printf '\377%09d' 0; printf '\200!' >&2", timeout=5,
+                )
+                await service._background_tasks[operation_id]
+                operation = service.get_operation_status(operation_id)
+                self.assertEqual(operation.status, "completed")
+                self.assertEqual(operation.result.return_code, 0)
+                self.assertTrue(operation.result.output_truncated)
+                self.assertEqual(operation.result.output, "\ufffd00000")
+                self.assertEqual(operation.result.output_tail, "\ufffd!")
+                self.assertEqual(service._last_output, "\ufffd00000")
+                self.assertEqual(service._last_output_tail, "\ufffd!")
+            with self.subTest(mode="sync"):
+                result = await service.run_command(r"printf 'A\377B'; printf '\342\202' >&2; (exit 7)")
+                self.assertEqual(result.return_code, 7)
+                self.assertFalse(result.success)
+                self.assertEqual(result.output, "A\ufffdB\ufffd")
+                self.assertFalse(result.output_truncated)
+                self.assertEqual(service._last_output, "A\ufffdB\ufffd")
+                self.assertIsNone(service._last_output_tail)
+            self.assertEqual((await service.run_command("echo $saved")).output, "kept")
+
+        asyncio.run(exercise())
+
     @unittest.skipIf(sys.platform == "win32", "uses a Bash here-document")
     def test_drains_build_report_while_submitting_generated_settings(self):
         # A blocked pipe write can also block the event loop and its timeout.
