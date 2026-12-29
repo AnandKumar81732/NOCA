@@ -101,7 +101,7 @@ Source entrypoints and individual packaged executables support these listener se
 
 Set the corresponding host to `127.0.0.1` for local clients only. Run each application in its own process because browser and terminal both use service-local `core`, `models`, and `services` module names.
 
-The source startup scripts `start.sh` and `start.bat` require the default browser port. Linux SSH setup starts the browser on port 8001. Use the individual browser launcher for a custom port.
+The source startup scripts `start.sh` and `start.bat` require the default browser port (8001). Use the individual browser launcher for a custom port.
 
 A browser service also needs a browser connection. Set `BROWSER_EXECUTABLE_PATH` to an installed Chrome/Chromium executable, or `BROWSER_CDP_URL` to a running browser's CDP endpoint. Set `BROWSER_HEADLESS=true` for headless launch. See [browser setup](browser.md#standalone-browser-setup). Starting the terminal service does not need either browser or computer service.
 
@@ -282,5 +282,5 @@ Inspect `logs/computer_controller.log`, `logs/browser_controller.log`, `logs/ter
 | Computer refuses a previously valid state | Check expiry, root/worker generation, epochs, focus/geometry changes, and cleanup; take a fresh observation. |
 
 Native diagnosis and fixture procedures are detailed in the platform guides
-linked from [computer execution](computer.md). Source SSH setup has additional
-host-environment side effects described in [SSH-accessible targets](../README_SSH.md).
+linked from [computer execution](computer.md). For remote deployment and
+startup, see [SSH-accessible targets](../README_SSH.md).
