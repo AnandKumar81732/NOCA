@@ -55,7 +55,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
 from .audit import AuditHooks, ModelRetryPolicy
-from .ledger import step_details as read_step_details
+from .ledger import model_result, step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import CompactActionSchema, FlatActionSchema, needs_flat_actions
 from .compaction import (CompactionError, ExecutorCompaction, archive_lineage, as_plain_conversation, read_archive,
@@ -550,9 +550,12 @@ class _RunHooks(AuditHooks):
             self.in_flight, self.last_tool_error = None, None
             raise
 
-    def _read_failure(self, call, code: str) -> ModelRetry:
+    def _read_failure(self, call, code: str, command: str | None = None) -> ModelRetry:
         self.last_tool_error = code
         self.in_flight = None
+        if call.tool_name == "terminal" and command == "read_file" and code == "service_http_413":
+            return ModelRetry(f"terminal read_file failed ({code}). The file may exceed the 1 MiB read limit. "
+                              "Use a targeted read-only check for the needed section. Do not retry the full read.")
         return ModelRetry(f"{call.tool_name} failed ({code}). This call cannot change the target; "
                           "observe again or use another approach.")
 
@@ -570,7 +573,7 @@ class _RunHooks(AuditHooks):
             raise error
         if self.in_flight["read_only"]:
             code = error.code if isinstance(error, ServiceError) else "read_tool_failed"
-            raise self._read_failure(call, code) from None
+            raise self._read_failure(call, code, args.get("command")) from None
         raise error
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
@@ -694,7 +697,7 @@ class _RunHooks(AuditHooks):
                 # Keep the already obtained screenshot even if parser integration fails.
                 self.observations[-1].result = {"observation": cleaned, "parser_error": error.code}
                 raise self._read_failure(call, error.code) from None
-        content = {"observation_id": observation_id, "result": cleaned}
+        content = {"observation_id": observation_id, **model_result(call.tool_name, cleaned)}
         if len(images) > 1:
             content["image_count"] = len(images)  # Indexes for inspect_image and zoom_screenshot.
         if wrapper is not None:
