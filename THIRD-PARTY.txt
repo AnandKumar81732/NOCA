@@ -51,7 +51,7 @@ ubuntu: libpython3.12-minimal 3.12.3-1ubuntu0.18 — LicenseRef-Ubuntu-python3.1
 ubuntu: libpython3.12-stdlib 3.12.3-1ubuntu0.18 — LicenseRef-Ubuntu-python3.12-3.12.3-1ubuntu0.18
 ubuntu: libpython3-stdlib 3.12.3-0ubuntu2.1 — LicenseRef-Ubuntu-python3-defaults-3.12.3-0ubuntu2.1
 ubuntu: libreadline8t64 8.2-4build1 — LicenseRef-Ubuntu-readline-8.2-4build1
-ubuntu: libsqlite3-0 3.45.1-1ubuntu2.12 — LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.12
+ubuntu: libsqlite3-0 3.45.1-1ubuntu2.15 — LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.15
 ubuntu: libssl3t64 3.0.13-0ubuntu3.18 — LicenseRef-Ubuntu-openssl-3.0.13-0ubuntu3.18
 python: logfire-api 5.4.0 — MIT
 python: markdown-it-py 4.2.0 — MIT
@@ -5085,7 +5085,7 @@ License: GPL-3
 
 
 ========================================================================
-LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.12
+LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.15
 ========================================================================
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: sqlite3
@@ -53453,7 +53453,7 @@ Public License instead of this License.  But first, please read
 
 
 ========================================================================
-Source archive sqlite3-3.45.1-1ubuntu2.12: www/copyright-release.pdf
+Source archive sqlite3-3.45.1-1ubuntu2.15: www/copyright-release.pdf
 ========================================================================
 %PDF-1.2
 %Çì¢
@@ -53542,7 +53542,7 @@ startxref
 
 
 ========================================================================
-Source archive sqlite3-3.45.1-1ubuntu2.12: www/copyright.html
+Source archive sqlite3-3.45.1-1ubuntu2.15: www/copyright.html
 ========================================================================
 <!DOCTYPE html>
 <html><head>
@@ -53786,7 +53786,7 @@ from scratch.
 
 
 ========================================================================
-Source archive sqlite3-3.45.1-1ubuntu2.12: www/copyright-release.html
+Source archive sqlite3-3.45.1-1ubuntu2.15: www/copyright-release.html
 ========================================================================
 <html>
 <title>SQLite Copyright Release Template</title>
@@ -53901,7 +53901,7 @@ Name (printed):
 
 
 ========================================================================
-Source archive sqlite3-3.45.1-1ubuntu2.12: sqlite3-3.45.1/LICENSE.md
+Source archive sqlite3-3.45.1-1ubuntu2.15: sqlite3-3.45.1/LICENSE.md
 ========================================================================
 The author disclaims copyright to this source code.  In place of
 a legal notice, here is a blessing:
@@ -53912,7 +53912,7 @@ a legal notice, here is a blessing:
 
 
 ========================================================================
-Source archive sqlite3-3.45.1-1ubuntu2.12: sqlite3-3.45.1/autoconf/tea/license.terms
+Source archive sqlite3-3.45.1-1ubuntu2.15: sqlite3-3.45.1/autoconf/tea/license.terms
 ========================================================================
 The author disclaims copyright to this source code.  In place of
 a legal notice, here is a blessing:

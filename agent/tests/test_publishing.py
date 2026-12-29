@@ -153,11 +153,11 @@ class PublishingChecks(unittest.TestCase):
                 self.assertEqual(source["source_sha256"], sdist["hash"])
 
     def test_install_pins_match_reviewed_binaries_and_sources(self):
-        """Keep both image stages on the exact reviewed Expat and Python revisions."""
+        """Keep both image stages on the reviewed Expat, Python and SQLite revisions."""
         root = SCRIPT.parents[1]
         plan, registry, *_ = self.checks.check_config(root)
         pins = []
-        for source, count in (("expat", 1), ("python3.12", 5)):
+        for source, count in (("expat", 1), ("python3.12", 5), ("sqlite3", 1)):
             packages = [p for p in registry["packages"] if p["kind"] == "ubuntu" and p.get("source_package") == source]
             sources = [p for p in plan["primary_sources"] if p["kind"] == "ubuntu" and p["source_package"] == source]
             self.assertEqual(len(packages), count)
