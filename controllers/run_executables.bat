@@ -2,13 +2,12 @@
 setlocal EnableDelayedExpansion
 
 rem Check the bundle ports before starting any service.
-if defined BROWSER_HOST if "!BROWSER_HOST: =!"=="" (
-    echo BROWSER_HOST must be a non-empty host. 1>&2
-    exit /b 2
-)
-if defined TERMINAL_HOST if "!TERMINAL_HOST: =!"=="" (
-    echo TERMINAL_HOST must be a non-empty host. 1>&2
-    exit /b 2
+for %%H in (BROWSER_HOST TERMINAL_HOST) do if defined %%H (
+    powershell.exe -NoProfile -NonInteractive -Command "if ([string]::IsNullOrWhiteSpace($env:%%H)) { exit 2 }"
+    if errorlevel 1 (
+        echo %%H must be a non-empty host. 1>&2
+        exit /b 2
+    )
 )
 if defined BROWSER_PORT if not "!BROWSER_PORT!"=="8001" (
     echo Bundle requires BROWSER_PORT=8001. Run individual controllers for custom ports. 1>&2

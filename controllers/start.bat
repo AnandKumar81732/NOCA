@@ -2,9 +2,12 @@
 setlocal EnableDelayedExpansion
 
 rem The browser health check uses the default port.
-if defined BROWSER_HOST if "!BROWSER_HOST: =!"=="" (
-    echo BROWSER_HOST must be a non-empty host. 1>&2
-    exit /b 2
+if defined BROWSER_HOST (
+    powershell.exe -NoProfile -NonInteractive -Command "if ([string]::IsNullOrWhiteSpace($env:BROWSER_HOST)) { exit 2 }"
+    if errorlevel 1 (
+        echo BROWSER_HOST must be a non-empty host. 1>&2
+        exit /b 2
+    )
 )
 if defined BROWSER_PORT if not "!BROWSER_PORT!"=="8001" (
     echo Bundle requires BROWSER_PORT=8001. Run individual controllers for custom ports. 1>&2

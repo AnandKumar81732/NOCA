@@ -46,17 +46,17 @@ class BundleListenerTests(unittest.TestCase):
 
     @staticmethod
     def invalid_settings(script):
-        yield "BROWSER_PORT", "18001"
-        yield "BROWSER_HOST", "  "
-        if script not in ("start.sh", "start.bat"):
-            yield "TERMINAL_PORT", "18002"
-            yield "TERMINAL_HOST", "  "
+        services = ("BROWSER",) if script in ("start.sh", "start.bat") else ("BROWSER", "TERMINAL")
+        for service in services:
+            yield f"{service}_PORT", "18001" if service == "BROWSER" else "18002"
+            for blank in ("  ", "\t", " \t "):
+                yield f"{service}_HOST", blank
 
     @unittest.skipIf(os.name == "nt", "POSIX shell fixture")
     def test_bundle_checks_environment_before_starting_services(self):
         for script in ("run_executables.sh", "start.sh", "run_macos.sh"):
             for variable, value in self.invalid_settings(script):
-                with self.subTest(script=script, variable=variable):
+                with self.subTest(script=script, variable=variable, value=value):
                     (self.root / ".env").write_text(f"{variable}='{value}'\n")
                     result = self.run_shell(script)
                     self.assertEqual(result.returncode, 2, result.stderr)
@@ -97,15 +97,17 @@ class BundleListenerTests(unittest.TestCase):
         for script in ("run_executables.bat", "start.bat"):
             shutil.copyfile(ROOT / script, self.root / script)
             for variable, value in self.invalid_settings(script):
-                with self.subTest(script=script, variable=variable):
+                with self.subTest(script=script, variable=variable, value=value):
                     env = dict(self.env, **{variable: value})
                     result = subprocess.run(["cmd.exe", "/d", "/c", script], cwd=self.root, env=env,
                                             capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertIn(variable, result.stderr)
             port = "18002" if script == "start.bat" else "8002"
-            env = dict(self.env, BROWSER_PORT="8001", TERMINAL_PORT=port)
-            result = subprocess.run(["cmd.exe", "/d", "/c", script], cwd=self.root, env=env,
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn("not found", result.stdout)
+            for hosts in ({}, {"BROWSER_HOST": " localhost\t", "TERMINAL_HOST": "127.0.0.1"}):
+                with self.subTest(script=script, hosts=hosts):
+                    env = dict(self.env, BROWSER_PORT="8001", TERMINAL_PORT=port, **hosts)
+                    result = subprocess.run(["cmd.exe", "/d", "/c", script], cwd=self.root, env=env,
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("not found", result.stdout)

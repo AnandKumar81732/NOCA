@@ -134,7 +134,7 @@ with patch("uvicorn.run") as run:
     def test_invalid_listener_overrides_prevent_startup(self):
         for service in ("browser", "terminal"):
             for field, values in (
-                ("HOST", ("", "  ")),
+                ("HOST", ("", "  ", "\t", " \t ")),
                 ("PORT", ("", "invalid", "0", "65536")),
             ):
                 variable = f"{service.upper()}_{field}"
