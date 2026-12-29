@@ -115,6 +115,15 @@ class PlanRepairTests(unittest.IsolatedAsyncioTestCase):
             {"steps": '<parameter name="$0">' + first, "$1": step("b"), "requirements": '<parameter name="$0">keep'}))
         self.assertEqual(([s["id"] for s in fields["steps"]], fields["requirements"], lost), (["a", "b"], ["keep"], []))
 
+    def test_duplicate_positional_aliases_are_ambiguous(self):
+        first = '<parameter name="$0">' + json.dumps(step("a"))
+        for positions in ({"$1": step("b"), "1": step("c")}, {"1": step("c"), "$1": step("b")},
+                          {"$1": step("b"), "$01": step("c")}):
+            with self.subTest(keys=list(positions)):
+                self.assertIsNone(repair_plan_arguments({"steps": first, **positions}))
+        self.assertIsNone(repair_plan_arguments(json.dumps({
+            "steps": [step("a")], "requirements": '<parameter name="$0">first', "1": "second", "$1": "third"})))
+
     async def test_repaired_plan_needs_no_correction_request(self):
         leaked = next(case["leaked"] for case in leaked_cases() if list(case["leaked"]) == ["requirements"])
         requests, events = [], []
@@ -376,7 +385,13 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_recorded_malformed_plan_is_corrected_through_chat_transport(self):
         # Actual benchmark output whose nested step fields were flattened: repair
         # cannot recover it, so the model's own correction must.
-        malformed = unrepairable_leak()
+        await self._assert_plan_correction(unrepairable_leak())
+
+    async def test_duplicate_positional_aliases_require_model_correction(self):
+        await self._assert_plan_correction({
+            "steps": '<parameter name="$0">' + json.dumps(step("a")), "$1": step("b"), "1": step("c")})
+
+    async def _assert_plan_correction(self, malformed):
         valid = {"requirements": ["Verify the requested result"], "steps": [step("verify")]}
         requests, reservations, events = [], [], []
 
@@ -407,6 +422,8 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("list_type", feedback[0]["content"])
         self.assertIn("extra_forbidden", feedback[0]["content"])
         self.assertEqual(sum(e["event"] == "model_response" for e in events), 2)
+        self.assertIn("planning_validation_error", [e["event"] for e in events])
+        self.assertNotIn("plan_arguments_repaired", [e["event"] for e in events])
 
     async def test_validation_correction_respects_remaining_and_configured_budget(self):
         for allocation, configured in [(1, 5), (5, 1)]:

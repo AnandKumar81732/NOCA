@@ -145,7 +145,10 @@ def repair_plan_arguments(args):
     try:
         for key, value in args.items():
             if match := _POSITION.fullmatch(key):
-                positional[int(match.group(1))] = value
+                index = int(match.group(1))
+                if index in positional:
+                    return None  # Aliases such as "$1" and "1" must not overwrite a step.
+                positional[index] = value
                 repaired = True
                 continue
             if key not in ("steps", "requirements"):

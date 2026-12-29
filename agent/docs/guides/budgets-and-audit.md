@@ -102,7 +102,17 @@ exchange and asks for a shorter response. A truncated plan gets a brevity remind
 For `max` or `xhigh` reasoning effort the planner also tries lower effort levels.
 These recovery calls are separate from provider retries and use the task's request budget.
 
+### Plan corrections
+
+If a plan assigns two entries to the same position (for example, `$1` and `1`),
+the planner asks for a correction within the remaining budget. It cannot safely
+choose which step or requirement to keep.
+
 ### Tools
+
+For Gemini computer actions, an explicit `"value": null` on `set_value` reaches
+validation like any other value. Omitting the field is still invalid. Malformed
+arguments use the normal tool correction budget before any action is sent.
 
 Tool failures are handled by what the tool could have changed.
 
