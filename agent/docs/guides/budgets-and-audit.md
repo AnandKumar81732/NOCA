@@ -104,9 +104,10 @@ These recovery calls are separate from provider retries and use the task's reque
 
 ### Plan corrections
 
-If a plan assigns two entries to the same position (for example, `$1` and `1`),
-the planner asks for a correction within the remaining budget. It cannot safely
-choose which step or requirement to keep.
+The planner asks for a correction when the raw JSON repeats a key in the
+same object (for example, two `steps` fields) or two keys such as `$1` and
+`1` refer to the same position. This protects steps and requirements from
+being overwritten. Each correction uses the remaining request budget.
 
 ### Tools
 
