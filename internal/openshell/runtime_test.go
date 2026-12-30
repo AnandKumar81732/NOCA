@@ -265,9 +265,9 @@ func TestCreateOwnedSandboxExplicitlyUsesDefaultWorkspace(t *testing.T) {
 	}
 	dockerDir := t.TempDir()
 	docker := `#!/bin/sh
-case "$1 $2" in
-  "build --tag") echo "$3" > "$DOCKER_TAGS" ;;
-  "image inspect")
+case "$1 $2 $3" in
+  "build --provenance=false --tag") echo "$4" > "$DOCKER_TAGS" ;;
+  "image inspect"*)
     echo "$5" >> "$DOCKER_TAGS"
     printf '{"id":"%s","os":"linux","architecture":"arm64"}' "$IMAGE_ID" ;;
   *) exit 1 ;;

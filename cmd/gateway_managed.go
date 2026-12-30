@@ -80,11 +80,25 @@ type liveSandboxIdentity struct {
 }
 
 func withGatewayMutation(ctx context.Context, fn func() error) error {
+	return withGatewayLock(ctx, false, fn)
+}
+
+// withGatewayUse lets independent sandbox creations run concurrently while
+// still excluding gateway lifecycle mutations such as stop and destroy.
+func withGatewayUse(ctx context.Context, fn func() error) error {
+	return withGatewayLock(ctx, true, fn)
+}
+
+func withGatewayLock(ctx context.Context, shared bool, fn func() error) error {
 	if err := os.MkdirAll(config.OpenShellRootDir(), 0o700); err != nil {
 		return err
 	}
 	lock := flock.New(config.OpenShellMutationLockPath(), flock.SetPermissions(0o600))
-	locked, err := lock.TryLockContext(ctx, 100*time.Millisecond)
+	tryLock := lock.TryLockContext
+	if shared {
+		tryLock = lock.TryRLockContext
+	}
+	locked, err := tryLock(ctx, 100*time.Millisecond)
 	if err != nil {
 		return err
 	}
