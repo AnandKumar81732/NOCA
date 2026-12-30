@@ -13,26 +13,51 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-const maxGuardrailsResponseBody = 1 << 20
+// Allow the policy to echo the full text plus bounded metadata. JSON can
+// encode a single input byte as a six-byte Unicode escape.
+const guardrailsResponseOverhead = 1 << 20
+
+func (p *Proxy) guardInference(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, target resolvedRoute) ([]byte, bool) {
+	if !target.guardrails.Enabled {
+		return body, true
+	}
+	decoded := false
+	if r.URL.Path == "/v1/completions" {
+		var err error
+		decoded, err = normalizeTokenPrompt(payload, target.vocabulary)
+		if errors.Is(err, errTokenConfig) {
+			writeError(w, http.StatusServiceUnavailable, "guardrail_unavailable", err.Error())
+			return nil, false
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "guardrail_input_unsupported", err.Error())
+			return nil, false
+		}
+	}
+	if decoded {
+		var err error
+		body, err = json.Marshal(payload)
+		if err != nil || len(body) > maxRequestBody {
+			writeError(w, http.StatusBadRequest, "guardrail_input_unsupported", "decoded prompt exceeds the request limit")
+			return nil, false
+		}
+	}
+	return body, p.checkGuardrails(w, r, payload, target.guardrails, decoded)
+}
 
 // checkGuardrails checks user text before any request reaches a model.
 // Requests without a user message (for example, tool continuations) are outside
 // the input-rail scope. Output and tool-result rails are not implemented here.
-func (p *Proxy) checkGuardrails(w http.ResponseWriter, r *http.Request, payload map[string]any) bool {
-	p.mu.RLock()
-	cfg := p.config.Guardrails
-	p.mu.RUnlock()
-	if !cfg.Enabled {
-		return true
-	}
+func (p *Proxy) checkGuardrails(w http.ResponseWriter, r *http.Request, payload map[string]any, cfg GuardrailsConfig, decoded bool) bool {
 	input, found, err := guardrailsUserInput(r.URL.Path, payload)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "guardrail_input_unsupported", err.Error())
 		return false
 	}
-	if !found || strings.TrimSpace(input) == "" {
+	if !found || (!decoded && strings.TrimSpace(input) == "") {
 		return true
 	}
 	status, err := p.runGuardrailsCheck(r.Context(), cfg, input)
@@ -77,28 +102,111 @@ func (p *Proxy) runGuardrailsCheck(parent context.Context, cfg GuardrailsConfig,
 	if response.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("guardrails returned HTTP %d", response.StatusCode)
 	}
-	var result struct {
-		Status  string  `json:"status"`
-		Content *string `json:"content"`
+	limit := min(int64(maxResponseBody), guardrailsResponseOverhead+6*int64(len(input)))
+	return decodeGuardrailsResult(response.Body, input, limit)
+}
+
+// Reject ambiguous decisions, including repeated fields with different casing.
+// encoding/json otherwise accepts the last value of each field.
+type guardrailField struct {
+	value *string
+}
+
+func (field *guardrailField) UnmarshalJSON(data []byte) error {
+	if field.value != nil || len(data) == 0 || data[0] != '"' {
+		return errors.New("invalid or repeated guardrail field")
 	}
-	decoder := json.NewDecoder(io.LimitReader(response.Body, maxGuardrailsResponseBody))
-	if err := decoder.Decode(&result); err != nil {
+	return json.Unmarshal(data, &field.value)
+}
+
+func decodeGuardrailsResult(reader io.Reader, input string, limit int64) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil || int64(len(data)) > limit || !utf8.Valid(data) {
+		return "", errors.New("invalid or oversized guardrails response")
+	}
+	var result struct {
+		Status  guardrailField `json:"status"`
+		Content guardrailField `json:"content"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
 		return "", fmt.Errorf("decode guardrails response: %w", err)
 	}
-	if result.Status == "" || result.Content == nil {
+	if result.Status.value == nil || *result.Status.value == "" || result.Content.value == nil {
 		return "", errors.New("guardrails response is missing status or content")
 	}
-	if strings.EqualFold(result.Status, "passed") && *result.Content != input {
+	if strings.EqualFold(*result.Status.value, "passed") && *result.Content.value != input {
 		return "", errors.New("guardrails passed status changed input content")
 	}
-	return strings.ToLower(result.Status), nil
+	return strings.ToLower(*result.Status.value), nil
 }
 
 func guardrailsUserInput(path string, payload map[string]any) (string, bool, error) {
-	if path == "/v1/responses" {
+	// Parser requests are handled separately before inference forwarding.
+	switch path {
+	case "/v1/embeddings":
+		return "", false, nil
+	case "/v1/chat/completions":
+		return chatUserInput(payload["messages"])
+	case "/v1/responses":
 		return responsesUserInput(payload["input"])
+	case "/v1/completions":
+		return completionsUserInput(payload)
+	default:
+		return "", false, errors.New("unsupported inference path for input guardrails")
 	}
-	messages, ok := payload["messages"].([]any)
+}
+
+func completionsUserInput(payload map[string]any) (string, bool, error) {
+	prompt, hasPrompt := payload["prompt"]
+	messages, hasMessages := payload["messages"]
+	if _, hasInput := payload["input"]; hasInput || hasPrompt == hasMessages {
+		return "", false, errors.New("completions require either prompt or messages as the only input")
+	}
+	if hasMessages {
+		if payload["suffix"] != nil {
+			return "", false, errors.New("completion suffix requires a prompt")
+		}
+		return chatUserInput(messages)
+	}
+
+	texts, err := completionPrompts(prompt)
+	if err != nil {
+		return "", false, err
+	}
+	if raw := payload["suffix"]; raw != nil {
+		suffix, ok := raw.(string)
+		if !ok {
+			return "", false, errors.New("completion suffix must be text")
+		}
+		if suffix != "" {
+			texts = append(texts, suffix)
+		}
+	}
+	// As with chat history, evaluate the complete text in a single check.
+	return strings.Join(texts, "\n"), true, nil
+}
+
+func completionPrompts(prompt any) ([]string, error) {
+	if text, ok := prompt.(string); ok {
+		return []string{text}, nil
+	}
+	batch, ok := prompt.([]any)
+	if !ok || len(batch) == 0 {
+		return nil, errors.New("completion prompt must be text or a non-empty array of strings")
+	}
+	texts := make([]string, 0, len(batch))
+	for _, raw := range batch {
+		text, ok := raw.(string)
+		if !ok {
+			return nil, errors.New("input guardrails only support text prompts")
+		}
+		texts = append(texts, text)
+	}
+	return texts, nil
+}
+
+func chatUserInput(input any) (string, bool, error) {
+	messages, ok := input.([]any)
 	if !ok {
 		return "", false, errors.New("chat messages must be an array")
 	}

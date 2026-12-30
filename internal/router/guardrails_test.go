@@ -7,24 +7,36 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
 
-func TestGuardrailsPreflight(t *testing.T) {
-	var upstreamCalls atomic.Int32
+type guardrailCalls struct {
+	upstream atomic.Int32
+	checks   atomic.Int32
+	input    atomic.Value
+}
+
+func newGuardrailsTestProxy(t *testing.T, calls *guardrailCalls) *Proxy {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamCalls.Add(1)
+		calls.upstream.Add(1)
+		var request struct{ Stream bool }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode upstream request: %v", err)
+		}
+		if request.Stream {
+			w.Header().Set(contentTypeHeader, "text/event-stream")
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
 		w.Header().Set(contentTypeHeader, jsonContentType)
 		_, _ = w.Write([]byte(`{"id":"r","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
 	}))
-	defer upstream.Close()
-	var checkCalls atomic.Int32
-	var checkedInput string
+	t.Cleanup(upstream.Close)
 	guardrails := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		checkCalls.Add(1)
+		calls.checks.Add(1)
 		if r.URL.Path != "/v1/checks" {
 			t.Errorf("guardrails path = %q", r.URL.Path)
 		}
@@ -41,19 +53,29 @@ func TestGuardrailsPreflight(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode check: %v", err)
 		}
-		if body.Model != "safety-model" || body.Guardrails.ConfigID != "noca-input" || len(body.Guardrails.RailTypes) != 1 || body.Guardrails.RailTypes[0] != "input" {
+		if len(body.Messages) != 1 || body.Model != "safety-model" || body.Guardrails.ConfigID != "noca-input" || len(body.Guardrails.RailTypes) != 1 || body.Guardrails.RailTypes[0] != "input" {
 			t.Errorf("unexpected guardrails request: %+v", body)
+			return
 		}
-		checkedInput = body.Messages[0].Content
-		status := testGuardrailsStatus(checkedInput)
-		_, _ = w.Write([]byte(`{"status":"` + status + `","content":` + strconv.Quote(checkedInput) + `}`))
+		input := body.Messages[0].Content
+		calls.input.Store(input)
+		status := testGuardrailsStatus(input)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": status, "content": input})
 	}))
-	defer guardrails.Close()
-	proxy := NewProxy(Config{
-		Routes:     map[string]Route{"alias": {Provider: "local", Model: "model", Timeout: 30}},
+	t.Cleanup(guardrails.Close)
+	return NewProxy(Config{
+		Routes: map[string]Route{
+			"alias":  {Provider: "local", Model: "model", Timeout: 30},
+			"parser": {Provider: "local", Model: "omni-parser", Capability: CapabilityParser},
+		},
 		Providers:  map[string]Provider{"local": {Type: "local", BaseURL: upstream.URL}},
 		Guardrails: GuardrailsConfig{Enabled: true, URL: guardrails.URL, ConfigID: "noca-input", Model: "safety-model", TimeoutSeconds: 2},
 	})
+}
+
+func TestGuardrailsPreflight(t *testing.T) {
+	var calls guardrailCalls
+	proxy := newGuardrailsTestProxy(t, &calls)
 	cases := []struct {
 		name, path, body string
 		wantCode         int
@@ -62,19 +84,60 @@ func TestGuardrailsPreflight(t *testing.T) {
 		wantInput        string
 	}{
 		{"chat allowed", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`, 200, 1, 1, "hello"},
-		{"chat blocked", "/v1/chat/completions", `{"model":"alias","stream":true,"messages":[{"role":"user","content":"block me"}]}`, 403, 1, 2, "block me"},
-		{"responses allowed", "/v1/responses", `{"model":"alias","input":[{"role":"user","content":[{"type":"input_text","text":"responses hello"}]}]}`, 200, 2, 3, "responses hello"},
-		{"modified rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"modify me"}]}`, 503, 2, 4, "modify me"},
-		{"multimodal rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a"}}]}]}`, 400, 2, 4, "modify me"},
-		{"probe bypass", "/v1/chat/completions", `{"model":"noca/_probe","messages":[]}`, 200, 2, 4, "modify me"},
+		{"chat blocked", "/v1/chat/completions", `{"model":"alias","stream":true,"messages":[{"role":"user","content":"block me"}]}`, 403, 0, 1, "block me"},
+		{"responses allowed", "/v1/responses", `{"model":"alias","input":[{"role":"user","content":[{"type":"input_text","text":"responses hello"}]}]}`, 200, 1, 1, "responses hello"},
+		{"responses blocked", "/v1/responses", `{"model":"alias","input":"block me"}`, 403, 0, 1, "block me"},
+		{"legacy allowed", "/v1/completions", `{"model":"alias","prompt":"hello"}`, 200, 1, 1, "hello"},
+		{"legacy blocked", "/v1/completions", `{"model":"alias","prompt":"block me","stream":true}`, 403, 0, 1, "block me"},
+		{"legacy messages", "/v1/completions", `{"model":"alias","messages":[{"role":"user","content":"block me"}]}`, 403, 0, 1, "block me"},
+		{"legacy messages allowed", "/v1/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`, 200, 1, 1, "hello"},
+		{"legacy batch", "/v1/completions", `{"model":"alias","prompt":["first","block me"]}`, 403, 0, 1, "first\nblock me"},
+		{"legacy suffix", "/v1/completions", `{"model":"alias","prompt":"first","suffix":"block me"}`, 403, 0, 1, "first\nblock me"},
+		{"legacy modified", "/v1/completions", `{"model":"alias","prompt":"modify me"}`, 503, 0, 1, "modify me"},
+		{"legacy token IDs", "/v1/completions", `{"model":"alias","prompt":[1,2]}`, 400, 0, 0, ""},
+		{"legacy mixed batch", "/v1/completions", `{"model":"alias","prompt":["ok",null]}`, 400, 0, 0, ""},
+		{"legacy empty batch", "/v1/completions", `{"model":"alias","prompt":[]}`, 400, 0, 0, ""},
+		{"legacy missing input", "/v1/completions", `{"model":"alias"}`, 400, 0, 0, ""},
+		{"legacy ambiguous", "/v1/completions", `{"model":"alias","prompt":"hello","messages":[]}`, 400, 0, 0, ""},
+		{"legacy unsupported input", "/v1/completions", `{"model":"alias","prompt":"hello","input":"other"}`, 400, 0, 0, ""},
+		{"legacy invalid suffix", "/v1/completions", `{"model":"alias","prompt":"hello","suffix":[1]}`, 400, 0, 0, ""},
+		{"legacy suffix with messages", "/v1/completions", `{"model":"alias","messages":[],"suffix":"hello"}`, 400, 0, 0, ""},
+		{"modified rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"modify me"}]}`, 503, 0, 1, "modify me"},
+		{"multimodal rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a"}}]}]}`, 400, 0, 0, ""},
+		{"probe bypass", "/v1/chat/completions", `{"model":"noca/_probe","messages":[]}`, 200, 0, 0, ""},
+		{"legacy probe", "/v1/completions", `{"model":"noca/_probe","prompt":"block me"}`, 200, 0, 0, ""},
+		{"parser", "/v1/completions", `{"model":"parser","image":"fixture"}`, 200, 1, 0, ""},
+		{"embeddings", "/v1/embeddings", `{"model":"alias","input":"hello"}`, 200, 1, 0, ""},
+		{"tool continuation", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"tool","content":"result"}]}`, 200, 1, 0, ""},
+		{"chat streaming", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}],"stream":true}`, 200, 1, 1, "hello"},
+		{"responses streaming", "/v1/responses", `{"model":"alias","input":"hello","stream":true}`, 200, 1, 1, "hello"},
+		{"legacy streaming", "/v1/completions", `{"model":"alias","prompt":["hello","world"],"stream":true}`, 200, 1, 1, "hello\nworld"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			calls.upstream.Store(0)
+			calls.checks.Store(0)
+			calls.input.Store("")
 			response := postJSON(proxy, tc.path, tc.body)
-			if response.Code != tc.wantCode || upstreamCalls.Load() != tc.wantUpstream || checkCalls.Load() != tc.wantCheck || checkedInput != tc.wantInput {
-				t.Fatalf("code=%d upstream=%d checks=%d input=%q body=%s", response.Code, upstreamCalls.Load(), checkCalls.Load(), checkedInput, response.Body.String())
+			if response.Code != tc.wantCode || calls.upstream.Load() != tc.wantUpstream || calls.checks.Load() != tc.wantCheck || calls.input.Load() != tc.wantInput {
+				t.Fatalf("code=%d upstream=%d checks=%d input=%q body=%s", response.Code, calls.upstream.Load(), calls.checks.Load(), calls.input.Load(), response.Body.String())
 			}
+			assertGuardrailsStream(t, tc.body, response)
 		})
+	}
+}
+
+func assertGuardrailsStream(t *testing.T, body string, response *httptest.ResponseRecorder) {
+	t.Helper()
+	var request struct{ Stream bool }
+	if err := json.Unmarshal([]byte(body), &request); err != nil {
+		t.Fatal(err)
+	}
+	if !request.Stream || response.Code != http.StatusOK {
+		return
+	}
+	if response.Header().Get(contentTypeHeader) != "text/event-stream" || response.Body.String() != "data: [DONE]\n\n" {
+		t.Fatalf("expected streamed response, got %v %q", response.Header(), response.Body.String())
 	}
 }
 
@@ -114,14 +177,31 @@ func TestGuardrailsUnavailableFailsClosed(t *testing.T) {
 	guardrails := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	url := guardrails.URL
 	guardrails.Close()
-	proxy := NewProxy(Config{
+	cfg := Config{
 		Routes:     map[string]Route{"alias": {Provider: "local", Model: "model", Timeout: 30}},
 		Providers:  map[string]Provider{"local": {Type: "local", BaseURL: upstream.URL}},
 		Guardrails: GuardrailsConfig{Enabled: true, URL: url, ConfigID: "input", Model: "safety", TimeoutSeconds: 1},
-	})
-	got := postJSON(proxy, "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`)
-	if got.Code != http.StatusServiceUnavailable || upstreamCalls.Load() != 0 {
-		t.Fatalf("code=%d upstream=%d", got.Code, upstreamCalls.Load())
+	}
+	proxy := NewProxy(cfg)
+	for path, body := range map[string]string{
+		"/v1/chat/completions": `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`,
+		"/v1/responses":        `{"model":"alias","input":"hello"}`,
+		"/v1/completions":      `{"model":"alias","prompt":"hello"}`,
+	} {
+		t.Run(path, func(t *testing.T) {
+			upstreamCalls.Store(0)
+			got := postJSON(proxy, path, body)
+			if got.Code != http.StatusServiceUnavailable || upstreamCalls.Load() != 0 {
+				t.Fatalf("code=%d upstream=%d", got.Code, upstreamCalls.Load())
+			}
+		})
+	}
+	cfg.Guardrails.Enabled = false
+	proxy.ReloadConfig(cfg)
+	upstreamCalls.Store(0)
+	got := postJSON(proxy, "/v1/completions", `{"model":"alias","prompt":[1,2]}`)
+	if got.Code != http.StatusOK || upstreamCalls.Load() != 1 {
+		t.Fatalf("guardrails disabled: code=%d upstream=%d", got.Code, upstreamCalls.Load())
 	}
 }
 
