@@ -129,8 +129,11 @@ class RootDiscoveryService:
         query: RootQuery,
         *,
         principal_hash: str,
+        observed_root_ids: frozenset[str] | None = None,
     ) -> RootListData:
-        return self._registry.query(query, principal_hash)
+        return self._registry.query(
+            query, principal_hash, observed_root_ids=observed_root_ids
+        )
 
     def cached_metadata(
         self,

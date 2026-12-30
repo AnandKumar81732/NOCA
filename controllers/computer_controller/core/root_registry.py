@@ -231,7 +231,13 @@ class BoundedRootRegistry:
                 return None
             return entry.record
 
-    def query(self, query: RootQuery, principal_hash: str) -> RootListData:
+    def query(
+        self,
+        query: RootQuery,
+        principal_hash: str,
+        *,
+        observed_root_ids: frozenset[str] | None = None,
+    ) -> RootListData:
         with self._lock:
             self._cleanup_locked(self._clock.monotonic_ns())
             ranked: list[tuple[tuple[object, ...], RootDescriptor]] = []
@@ -244,6 +250,8 @@ class BoundedRootRegistry:
                 ):
                     continue
                 descriptor = record.descriptor
+                if observed_root_ids is not None and descriptor.root_id not in observed_root_ids:
+                    continue
                 if not self._matches_query(descriptor, query):
                     continue
                 reason, rank = self._rank(

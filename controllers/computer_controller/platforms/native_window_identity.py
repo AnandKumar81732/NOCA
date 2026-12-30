@@ -34,7 +34,7 @@ class NativeWindowIdentityMap:
 
     def identity(self, scope: tuple[object, ...], native_window: object) -> str:
         for identity, (candidate_scope, candidate) in tuple(self._entries.items()):
-            if candidate_scope == scope and self._same_window(candidate, native_window):
+            if candidate_scope == scope and self.same_window(candidate, native_window):
                 self._entries[identity] = (scope, native_window)
                 self._entries.move_to_end(identity)
                 return identity
@@ -64,7 +64,7 @@ class NativeWindowIdentityMap:
         matches = [
             candidate
             for candidate in candidates
-            if self._same_window(retained, candidate)
+            if self.same_window(retained, candidate)
         ]
         if len(matches) != 1:
             return None
@@ -74,7 +74,7 @@ class NativeWindowIdentityMap:
         return resolved
 
     @staticmethod
-    def _same_window(left: object, right: object) -> bool:
+    def same_window(left: object, right: object) -> bool:
         if left is right:
             return True
         try:

@@ -1183,6 +1183,32 @@ class WindowsUiaSemanticProviderTests(
         self.assertTrue(released.ok)
         self.assertTrue(released.data.released)
 
+    def test_retained_invoke_refuses_a_window_that_disappeared_before_dispatch(self):
+        worker, backend = worker_for(
+            FakeUiaElement("window", "ControlType.Window", hwnd=100, children=[button()])
+        )
+        owner, element = owner_and_element(observe(worker), index=1)
+        backend.failures["resolve_root"] = WindowsUiaNativeError(
+            code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+            category="uia_root_not_found",
+            message="window closed",
+        )
+
+        result = dispatch(
+            worker,
+            owner,
+            element,
+            InvokeAction(action="invoke", target=SemanticRefTarget(ref="@e2")),
+            "window_gone",
+        )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
+        self.assertFalse(result.native_call_started)
+        self.assertFalse(result.native_call_completed)
+        self.assertEqual(backend.performed, [])
+        self.assertFalse(any(call[0] == "enumerate_roots" for call in backend.calls))
+
     def test_native_fault_and_deadline_preserve_causal_facts(self):
         worker, backend = worker_for(button())
         response = observe(worker)

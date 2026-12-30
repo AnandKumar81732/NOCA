@@ -870,6 +870,73 @@ class HttpAdmissionTests(unittest.TestCase):
         self.assertEqual(request.command, AxCommand.ENUMERATE_ROOTS)
         self.assertTrue(request.payload.include_transient)
 
+    def test_default_list_drops_semantic_window_closed_before_screenshot(self):
+        client, service = self._observation_client()
+        worker = service._semantic_worker
+        window = build_native_root(3).model_copy(
+            update={"provider": service._semantic_provider}
+        )
+        for path in ("/accessibility/roots", "/accessibility/windows"):
+            with self.subTest(path=path):
+                worker.send.return_value.data = AxEnumerateRootsResult(
+                    provider_generation=1, roots=[window],
+                )
+                before = client.get(path).json()["data"]["roots"]
+                self.assertCountEqual(
+                    [r["provider"] for r in before],
+                    [service._semantic_provider, service._visual_provider],
+                )
+                worker.send.return_value.data = AxEnumerateRootsResult(
+                    provider_generation=1, roots=[],
+                )
+                self.assertEqual(client.get("/screenshot/").status_code, 200)
+                after = client.get(path).json()["data"]["roots"]
+                self.assertEqual(
+                    [r["provider"] for r in after], [service._visual_provider]
+                )
+
+    def test_default_list_hides_but_preserves_live_dialog_identity(self):
+        client, service = self._observation_client()
+        dialog = build_native_root(3, kind=RootKind.DIALOG, transient=True).model_copy(
+            update={"provider": service._semantic_provider}
+        )
+
+        def discover(request):
+            roots = [dialog] if request.payload.include_transient else []
+            data = AxEnumerateRootsResult(provider_generation=1, roots=roots)
+            return mock.Mock(ok=True, data=data)
+
+        service._semantic_worker.send.side_effect = discover
+        path = "/accessibility/roots?kind=dialog"
+        first, = client.get(path + "&include_transient=true").json()["data"]["roots"]
+        self.assertEqual(client.get(path).json()["data"]["roots"], [])
+        again, = client.get(path + "&include_transient=true").json()["data"]["roots"]
+        self.assertEqual(again["root_id"], first["root_id"])
+
+    def test_partial_and_failed_scans_do_not_retire_other_semantic_roots(self):
+        client, service = self._observation_client()
+        roots = client.get("/accessibility/roots").json()["data"]["roots"]
+        desktop = next(r for r in roots if r["kind"] == "desktop")
+        window = next(r for r in roots if r["kind"] == "window")
+        worker = service._semantic_worker
+        worker.send.return_value.data = AxEnumerateRootsResult(
+            provider_generation=1, roots=[],
+        )
+        scoped = client.get("/accessibility/roots", params={"pid": window["pid"]})
+        self.assertEqual(
+            [r["root_id"] for r in scoped.json()["data"]["roots"]], [window["root_id"]]
+        )
+        worker.send.side_effect = RuntimeError("worker offline")
+        partial = client.get("/accessibility/roots", params={"limit": 1})
+        self.assertEqual(partial.status_code, 200)
+        self.assertEqual(
+            [r["root_id"] for r in partial.json()["data"]["roots"]], [window["root_id"]]
+        )
+        self.assertFalse(partial.json()["data"]["truncated"])
+        service._roots.require_live(
+            desktop["root_id"], principal_hash=_principal_hash("full-token")
+        )
+
     def test_screenshot_never_falls_back_from_semantic_or_stale_root(self):
         client, service = self._observation_client()
         roots = client.get("/accessibility/roots").json()["data"]["roots"]

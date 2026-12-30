@@ -287,12 +287,12 @@ def send(worker, command, payload, suffix, *, deadline=10_000_000_000):
     )
 
 
-def observe(worker, *, max_nodes=100, max_depth=20, retain=True, value_limit=256):
+def observe(worker, *, root=None, max_nodes=100, max_depth=20, retain=True, value_limit=256):
     return send(
         worker,
         AxCommand.OBSERVE_SEMANTIC,
         AxObserveSemanticPayload(
-            root=provider_root(),
+            root=provider_root() if root is None else root,
             view=SemanticView.TREE,
             roles=[],
             states=[],
@@ -771,6 +771,49 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
             [call for call in backend.calls if call[0] == "perform_action"],
             [("perform_action", "menu", 1)],
         )
+
+    def test_dispatch_requires_the_original_window_even_if_its_accessible_id_is_reused(self):
+        locator = provider_root().model_copy(update={
+            "provider_identity": "atspi:1234:1:accessible-id:main",
+            "native_surface_identity": "accessible-id:main",
+        })
+        for state in ("live", "gone", "replaced"):
+            with self.subTest(state=state):
+                window = NativeNode("main", "frame", children=[make_button()])
+                worker, backend = worker_for(window)
+                tree = observe(worker, root=locator).data
+                owner, element = owner_and_element(worker, tree, index=1)
+                if state == "gone":
+                    backend.failures["resolve_root"] = LinuxAtspiNativeError(
+                        code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                        category="atspi_root_not_found",
+                        message="window closed",
+                    )
+                elif state == "replaced":
+                    backend.root = NativeNode("main", "frame", name="Replacement")
+
+                result = send(
+                    worker,
+                    AxCommand.DISPATCH_SEMANTIC,
+                    AxDispatchSemanticPayload(
+                        transaction_id="txn_lnx_window",
+                        action_index=0,
+                        owner=owner,
+                        element=element,
+                        action=PressAction(action="press", target=SemanticRefTarget(ref="@e2")),
+                    ),
+                    "dispatch_window",
+                )
+                calls = [call for call in backend.calls if call[0] == "perform_action"]
+                if state == "live":
+                    self.assertTrue(result.ok, result.error)
+                    self.assertEqual(calls, [("perform_action", "button-ok", 0)])
+                else:
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.error.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
+                    self.assertFalse(result.native_call_started)
+                    self.assertFalse(result.native_call_completed)
+                    self.assertEqual(calls, [])
 
     def test_dispatch_fault_preserves_native_start_and_return_facts(self):
         worker, backend = worker_for(make_button())

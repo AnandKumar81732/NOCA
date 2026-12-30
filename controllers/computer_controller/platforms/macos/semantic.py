@@ -285,6 +285,13 @@ class PyObjCMacAxBackend:
             return self._desktop_root(deadline_ns)
 
         pid = root.pid
+        running = self._appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if (
+            running is None
+            or running.isTerminated()
+            or _macos_process_generation(running) != root.process_generation
+        ):
+            raise self._root_not_found()
         application = self._ax.AXUIElementCreateApplication(pid)
         if root.native_surface_identity == f"application:{pid}":
             return self._validate_root(application, deadline_ns)
@@ -936,7 +943,8 @@ class _LookElement:
 @dataclass(frozen=True)
 class _LookRecord:
     look_id: str
-    provider_generation: int
+    root: NativeRootLocator
+    native_root: object
     elements: Mapping[str, _LookElement]
 
 
@@ -963,7 +971,7 @@ class _NativeLookTable:
         if (
             owner.owner_slot_id != slot_id
             or owner.owner_worker_generation != generation
-            or owner.provider_generation != record.provider_generation
+            or owner.provider_generation != record.root.provider_generation
         ):
             return None
         return record
@@ -1279,7 +1287,8 @@ class MacAxSemanticWorker:
             self._looks.insert(
                 _LookRecord(
                     look_id=look_id,
-                    provider_generation=payload.root.provider_generation,
+                    root=payload.root,
+                    native_root=root,
                     elements=MappingProxyType(dict(look_elements)),
                 )
             )
@@ -1628,7 +1637,7 @@ class MacAxSemanticWorker:
     def _resolve(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
         assert isinstance(payload, AxResolveTargetPayload)
-        element = self._look_element(payload.owner, payload.element)
+        _, element = self._look_element(payload.owner, payload.element)
         if payload.required_action not in element.actions:
             raise MacAxNativeError(
                 code=AxWorkerErrorCode.OPERATION_UNSUPPORTED,
@@ -1648,7 +1657,7 @@ class MacAxSemanticWorker:
     def _dispatch(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
         assert isinstance(payload, AxDispatchSemanticPayload)
-        element = self._look_element(payload.owner, payload.element)
+        record, element = self._look_element(payload.owner, payload.element)
         operation = _dispatch_operation(payload, element.actions)
         if operation not in element.actions:
             raise MacAxNativeError(
@@ -1665,6 +1674,30 @@ class MacAxSemanticWorker:
                 category="protected_value",
                 message="protected macOS Accessibility values cannot be changed",
             )
+
+        # A retained element may still accept an action after its window
+        # disappears. Check the original root before marking any mutation started.
+        if not isinstance(record.root.pid, UnsetType):
+            try:
+                live = self._backend.resolve_root(
+                    record.root, request.absolute_deadline_monotonic_ns
+                )
+            except MacAxNativeError as exc:
+                if exc.code != AxWorkerErrorCode.ELEMENT_NOT_FOUND:
+                    raise
+                raise MacAxNativeError(
+                    code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                    category="ax_root_not_found",
+                    message="the original accessibility root is unavailable",
+                ) from exc
+            if not NativeWindowIdentityMap.same_window(record.native_root, live):
+                raise MacAxNativeError(
+                    code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                    category="ax_root_replaced",
+                    message="the original accessibility root was replaced",
+                )
+            if self._monotonic_ns() >= request.absolute_deadline_monotonic_ns:
+                raise MacAxDeadlineExceeded()
 
         started = True
         try:
@@ -1822,7 +1855,7 @@ class MacAxSemanticWorker:
         self,
         owner: NativeLookOwner,
         locator: NativeElementLocator,
-    ) -> _LookElement:
+    ) -> tuple[_LookRecord, _LookElement]:
         record = self._looks.get(
             owner,
             generation=self.generation,
@@ -1847,7 +1880,7 @@ class MacAxSemanticWorker:
                 category="element_not_found",
                 message="the exact macOS AX element is unavailable",
             )
-        return element
+        return record, element
 
     def _success(
         self,

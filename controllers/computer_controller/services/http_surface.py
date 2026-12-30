@@ -147,13 +147,22 @@ class Phase1HttpApplicationService:
         absolute_deadline_monotonic_ns: int,
         cancellation,
     ) -> RootListData:
-        self._refresh_roots(
+        refreshed = self._refresh_roots(
             query,
             principal_hash=principal_hash,
             absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
             cancellation=cancellation,
         )
-        return self._roots.list_roots(query, principal_hash=principal_hash)
+        # A filtered scan can say what it saw, not which other roots are gone.
+        # Limit this response to fresh observations without retiring cached IDs.
+        observed = frozenset(
+            root.descriptor.root_id
+            for records in refreshed.values()
+            for root in records
+        )
+        return self._roots.list_roots(
+            query, principal_hash=principal_hash, observed_root_ids=observed
+        )
 
     def semantic_observe(
         self,
@@ -422,8 +431,8 @@ class Phase1HttpApplicationService:
         absolute_deadline_monotonic_ns: int,
         cancellation,
         include_semantic: bool = True,
-    ) -> frozenset[str]:
-        refreshed: set[str] = set()
+    ) -> dict[str, tuple[RootRecord, ...]]:
+        refreshed: dict[str, tuple[RootRecord, ...]] = {}
         pid = None if isinstance(query.pid, UnsetType) else query.pid
         authoritative = pid is None and query.include_transient
         if self._visual_adapter is not None and self._visual_provider is not None:
@@ -450,7 +459,7 @@ class Phase1HttpApplicationService:
                     self._visual_provider, type(exc).__name__, getattr(exc, "reason", exc),
                 )
             else:
-                self._roots.reconcile_provider_result(
+                refreshed[self._visual_provider] = self._roots.reconcile_provider_result(
                     result,
                     principal_hash=principal_hash,
                     provider=self._visual_provider,
@@ -461,9 +470,8 @@ class Phase1HttpApplicationService:
                     ),
                     cancellation=cancellation,
                 )
-                refreshed.add(self._visual_provider)
         if not include_semantic:
-            return frozenset(refreshed)
+            return refreshed
         if self._semantic_worker is not None and self._semantic_provider is not None:
             request_id = self._identities.new_request_id()
             try:
@@ -493,7 +501,7 @@ class Phase1HttpApplicationService:
             if response is not None and response.ok and isinstance(
                 response.data, AxEnumerateRootsResult
             ):
-                self._roots.reconcile_provider_result(
+                refreshed[self._semantic_provider] = self._roots.reconcile_provider_result(
                     response.data,
                     principal_hash=principal_hash,
                     provider=self._semantic_provider,
@@ -504,10 +512,9 @@ class Phase1HttpApplicationService:
                     ),
                     cancellation=cancellation,
                 )
-                refreshed.add(self._semantic_provider)
         if not refreshed:
             raise HttpCapabilityUnavailable("root_discovery", "unavailable")
-        return frozenset(refreshed)
+        return refreshed
 
     def _semantic_root(
         self,

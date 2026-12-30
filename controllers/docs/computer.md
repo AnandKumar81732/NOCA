@@ -93,6 +93,16 @@ Resource epochs track mutations known to this service. Human input and unrelated
 processes can change the UI without updating those epochs, so action preflight
 also checks live native conditions.
 
+Root and window listings show only roots observed during the current request.
+A filtered listing can omit a live window without invalidating its saved ID.
+
+Before acting on a retained window snapshot, the worker checks that the original
+window is still available. If the window is gone before the first action, the
+controller returns HTTP 410 with `root_gone`. Select the intended window again
+and take a new snapshot. If the window disappears partway through a batch,
+inspect the individual results before retrying. Earlier actions may have taken
+effect, and the controller skips the remaining actions.
+
 ### Visual capture and artifacts
 
 `GET /screenshot/` accepts either `root_id` or `display_id`, never both. PNG is
