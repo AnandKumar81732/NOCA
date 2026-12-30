@@ -51,6 +51,8 @@ from computer_controller.contracts.workers import (
     AxCommand,
     AxDispatchResult,
     AxDispatchSemanticPayload,
+    AxEnumerateRootsPayload,
+    AxEnumerateRootsResult,
     AxProbePayload,
     AxRequestEnvelope,
     AxResponseEnvelope,
@@ -1466,6 +1468,49 @@ class SemanticWorkerSupervisorTests(unittest.TestCase):
             worker_generation=generation,
             payload=AxProbePayload(),
         )
+
+    def _root_scan(self):
+        class ListingClient(SyntheticSemanticWorkerClient):
+            def send(self, request):
+                if request.command == AxCommand.ENUMERATE_ROOTS:
+                    result = AxEnumerateRootsResult(
+                        provider_generation=self.generation, roots=[]
+                    )
+                    return self._success(request, result)
+                return super().send(request)
+
+        supervisor = Slot0SemanticWorkerSupervisor(
+            clock=ManualClock(), client_factory=ListingClient, pending_max=1,
+        )
+        self.addCleanup(supervisor.close)
+        request = self.request().model_copy(update={
+            "command": AxCommand.ENUMERATE_ROOTS,
+            "payload": AxEnumerateRootsPayload(provider="synthetic", include_transient=True),
+        })
+        return supervisor, request
+
+    def test_even_empty_root_scans_publish_before_releasing_the_slot(self):
+        supervisor, request = self._root_scan()
+        published = []
+
+        def publish(data):
+            published.append((data, supervisor.diagnostics().in_flight))
+
+        response = supervisor.send(request, on_roots=publish)
+        self.assertTrue(response.ok)
+        self.assertEqual(published, [(response.data, True)])
+        self.assertFalse(supervisor.diagnostics().in_flight)
+
+    def test_root_publication_error_releases_slot_without_restarting_worker(self):
+        supervisor, request = self._root_scan()
+        publish = mock.Mock(side_effect=RuntimeError("registry full"))
+        with self.assertRaisesRegex(RuntimeError, "registry full"):
+            supervisor.send(request, on_roots=publish)
+        diagnostics = supervisor.diagnostics()
+        self.assertFalse(diagnostics.in_flight)
+        self.assertEqual(diagnostics.restart_count, 0)
+        self.assertEqual(diagnostics.protocol_failure_count, 0)
+        self.assertTrue(supervisor.send(self.request()).ok)
 
     def test_slot_zero_restart_rejects_stale_generation(self):
         clock = ManualClock()

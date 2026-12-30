@@ -410,6 +410,27 @@ class RootRegistryReconciliationTests(unittest.TestCase):
         self.assertEqual(untouched.lifecycle, RootLifecycle.ACTIVE)
         self.assertEqual(fixture.registry.drain_events(), ())
 
+    def test_partial_scan_missing_process_identity_preserves_known_window(self):
+        fixture = RegistryFixture(durable_grace_ms=2_000)
+        original, = fixture.reconcile([descriptor()])
+        saved_id = original.descriptor.root_id
+
+        # X11 and Win32 can still report the handle when the process lookup fails.
+        unknown, = fixture.reconcile([descriptor(pid=None)], authoritative=False)
+        self.assertNotEqual(unknown.descriptor.root_id, saved_id)
+        fixture.clock.advance_ms(2_001)
+        self.assertEqual(
+            fixture.registry.lookup(saved_id, PRINCIPAL_A).lifecycle, RootLifecycle.ACTIVE
+        )
+        recovered, = fixture.reconcile([descriptor()])
+        self.assertEqual(recovered.descriptor.root_id, saved_id)
+
+        # A positive owner change on the same handle still invalidates the ID.
+        fixture.reconcile([descriptor(pid=200)], authoritative=False)
+        self.assertEqual(
+            fixture.registry.lookup(saved_id, PRINCIPAL_A).lifecycle, RootLifecycle.RETIRING
+        )
+
     def test_expired_grace_retires_and_reappearance_gets_new_identity(self):
         fixture = RegistryFixture(durable_grace_ms=100)
         first = fixture.reconcile([descriptor()])[0]

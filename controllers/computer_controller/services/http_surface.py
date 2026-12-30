@@ -50,6 +50,10 @@ from computer_controller.core.semantic import (
     SemanticReferenceError,
     SemanticStateUnavailable,
 )
+from computer_controller.core.semantic_worker import (
+    SemanticWorkerSupervisorError,
+    Slot0SemanticWorkerSupervisor,
+)
 from computer_controller.services.root_discovery import (
     RootGoneError,
     RootNotFoundError,
@@ -486,44 +490,53 @@ class Phase1HttpApplicationService:
             # Screenshots skip semantic discovery. Reconcile all roots in the
             # existing unscoped scan and filter dialogs in the response.
             # A PID-scoped scan cannot establish what disappeared elsewhere.
-            request_id = self._identities.new_request_id()
-            try:
-                response = self._semantic_worker.send(
-                    AxRequestEnvelope(
-                        contract_version=CONTRACT_VERSION,
-                        request_id=request_id,
-                        command=AxCommand.ENUMERATE_ROOTS,
-                        absolute_deadline_monotonic_ns=(
-                            absolute_deadline_monotonic_ns
-                        ),
-                        worker_generation=self._semantic_worker.generation,
-                        payload=AxEnumerateRootsPayload(
-                            provider=self._semantic_provider,
-                            include_transient=pid is None or query.include_transient,
-                            **({"pid": pid} if pid is not None else {}),
-                        ),
-                    )
+            worker = self._semantic_worker
+            provider = self._semantic_provider
+            request = AxRequestEnvelope(
+                contract_version=CONTRACT_VERSION,
+                request_id=self._identities.new_request_id(),
+                command=AxCommand.ENUMERATE_ROOTS,
+                absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+                worker_generation=worker.generation,
+                payload=AxEnumerateRootsPayload(
+                    provider=provider,
+                    include_transient=pid is None or query.include_transient,
+                    **({"pid": pid} if pid is not None else {}),
+                ),
+            )
+
+            def publish(result: AxEnumerateRootsResult) -> None:
+                refreshed[provider] = self._roots.reconcile_provider_result(
+                    result,
+                    principal_hash=principal_hash,
+                    provider=provider,
+                    authoritative=pid is None,
+                    discovered_at=self._clock.wall_timestamp(),
+                    absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+                    cancellation=cancellation,
                 )
-            except RuntimeError:
-                response = None
+
+            if isinstance(worker, Slot0SemanticWorkerSupervisor):
+                # Reconcile while this request still owns the worker slot. A
+                # newer scan cannot publish first, even after the same PID reopens.
+                try:
+                    response = worker.send(request, on_roots=publish)
+                except SemanticWorkerSupervisorError:
+                    response = None
+            else:
+                # Direct clients have no supervisor slot to release.
+                try:
+                    response = worker.send(request)
+                except RuntimeError:
+                    response = None
+                if response is not None and response.ok and isinstance(
+                    response.data, AxEnumerateRootsResult
+                ):
+                    publish(response.data)
             if response is not None and not response.ok:
                 logging.getLogger(__name__).warning(
                     "Semantic root discovery failed: provider=%s code=%s category=%s",
-                    self._semantic_provider, response.error.code, response.error.category,
-                )
-            if response is not None and response.ok and isinstance(
-                response.data, AxEnumerateRootsResult
-            ):
-                refreshed[self._semantic_provider] = self._roots.reconcile_provider_result(
-                    response.data,
-                    principal_hash=principal_hash,
-                    provider=self._semantic_provider,
-                    authoritative=pid is None,
-                    discovered_at=self._clock.wall_timestamp(),
-                    absolute_deadline_monotonic_ns=(
-                        absolute_deadline_monotonic_ns
-                    ),
-                    cancellation=cancellation,
+                    provider, response.error.code, response.error.category,
                 )
         if not refreshed:
             raise HttpCapabilityUnavailable("root_discovery", "unavailable")

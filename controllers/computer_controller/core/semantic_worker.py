@@ -14,6 +14,7 @@ from computer_controller.contracts.base import CONTRACT_VERSION
 from computer_controller.contracts.protocols import Clock, SemanticWorkerClient
 from computer_controller.contracts.workers import (
     AxCommand,
+    AxEnumerateRootsResult,
     AxRequestEnvelope,
     AxResponseEnvelope,
     AxWorkerError,
@@ -91,7 +92,13 @@ class Slot0SemanticWorkerSupervisor:
         with self._condition:
             return self._generation
 
-    def send(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
+    def send(
+        self,
+        request: AxRequestEnvelope,
+        *,
+        on_roots: Callable[[AxEnumerateRootsResult], None] | None = None,
+    ) -> AxResponseEnvelope:
+        """Run a request and optionally publish its roots before freeing the slot."""
         with self._condition:
             if self._closed:
                 raise SemanticWorkerClosed("semantic worker supervisor is closed")
@@ -146,7 +153,6 @@ class Slot0SemanticWorkerSupervisor:
         try:
             response = client.send(request)
             self._validate_response(request, response, generation)
-            return response
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
@@ -175,6 +181,16 @@ class Slot0SemanticWorkerSupervisor:
                     request.command == AxCommand.DISPATCH_SEMANTIC
                 ),
             )
+        else:
+            # Preserve native scan order without holding the condition lock.
+            # A publication failure is not a transport fault and must propagate.
+            if (
+                on_roots is not None
+                and response.ok
+                and isinstance(response.data, AxEnumerateRootsResult)
+            ):
+                on_roots(response.data)
+            return response
         finally:
             with self._condition:
                 self._in_flight = False

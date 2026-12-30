@@ -714,6 +714,15 @@ class BoundedRootRegistry:
                     result[root_id] = RootInvalidationReason.AMBIGUOUS_IDENTITY
                     continue
                 native = surface_candidates[0]
+                # A partial visual scan can retain the window handle but
+                # lose the process lookup. That alone cannot prove reuse.
+                if (
+                    not discovery.authoritative
+                    and isinstance(pid, int)
+                    and isinstance(native.pid, UnsetType)
+                    and native.kind == record.descriptor.kind
+                ):
+                    continue
                 if (
                     self._optional_int(record.descriptor.pid)
                     == self._optional_int(native.pid)

@@ -4,8 +4,10 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -62,9 +64,14 @@ from computer_controller.contracts.testing.builders import (
     build_semantic_state,
     build_visual_state,
 )
-from computer_controller.contracts.workers import AxCommand, AxEnumerateRootsResult
+from computer_controller.contracts.workers import (
+    AxCommand,
+    AxEnumerateRootsResult,
+    AxResponseEnvelope,
+)
 from computer_controller.core.identities import identity_authority
 from computer_controller.core.scheduler import SchedulerRejected
+from computer_controller.core.semantic_worker import Slot0SemanticWorkerSupervisor
 from computer_controller.services.canonical_adapters import canonical_action_transaction
 from computer_controller.services.http_surface import (
     HttpCapabilityUnavailable,
@@ -905,6 +912,80 @@ class HttpAdmissionTests(unittest.TestCase):
                 self.assertEqual(
                     [r["provider"] for r in after], [service._visual_provider]
                 )
+
+    def test_semantic_list_reconciles_before_the_next_scan_enters_the_worker(self):
+        client, service = self._observation_client()
+        service._visual_adapter = None
+        path = "/accessibility/roots"
+        for scoped in (False, True):
+            with self.subTest(scoped=scoped), ThreadPoolExecutor(max_workers=2) as pool:
+                # The older scan precedes either a window opening or a PID being reused.
+                window = build_native_root(3 if scoped else 4).model_copy(update={
+                    "provider": service._semantic_provider, "process_generation": 2,
+                })
+                previous = build_native_root(2).model_copy(update={
+                    "provider": service._semantic_provider, "pid": window.pid,
+                })
+                params = {"pid": window.pid} if scoped else {}
+                reconciling, release, queued_or_sent = Event(), Event(), Event()
+                transport = mock.Mock()
+                worker = service._semantic_worker = Slot0SemanticWorkerSupervisor(
+                    clock=service._clock,
+                    client_factory=lambda generation: transport,
+                    pending_max=1,
+                )
+                self.addCleanup(worker.close)
+
+                def send(request):
+                    if transport.send.call_count == 1:
+                        roots = [previous] if scoped else []
+                    else:
+                        queued_or_sent.set()
+                        roots = [window]
+                    return AxResponseEnvelope(
+                        contract_version=1, request_id=request.request_id, command=request.command,
+                        worker_generation=1, ok=True,
+                        native_call_started=True, native_call_completed=True,
+                        data=AxEnumerateRootsResult(provider_generation=1, roots=roots),
+                    )
+
+                transport.send.side_effect = send
+                reconcile = service._roots.reconcile_provider_result
+                wait = worker._condition.wait
+
+                def pause_first(*args, **kwargs):
+                    if not reconciling.is_set():
+                        reconciling.set()
+                        self.assertTrue(release.wait(timeout=5))
+                    return reconcile(*args, **kwargs)
+
+                def signal_wait(*args, **kwargs):
+                    queued_or_sent.set()
+                    return wait(*args, **kwargs)
+
+                with (
+                    mock.patch.object(service._roots, "reconcile_provider_result", pause_first),
+                    mock.patch.object(worker._condition, "wait", signal_wait),
+                ):
+                    first = pool.submit(client.get, path, params=params)
+                    try:
+                        self.assertTrue(reconciling.wait(timeout=2))
+                        second = pool.submit(client.get, path, params=params)
+                        self.assertTrue(queued_or_sent.wait(timeout=2))
+                        self.assertEqual(transport.send.call_count, 1)
+                        self.assertEqual(worker.diagnostics().pending, 1)
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(timeout=3).status_code, 200)
+                    response = second.result(timeout=3)
+                self.assertEqual(response.status_code, 200)
+                current, = response.json()["data"]["roots"]
+                self.assertEqual(current["title"], window.title)
+                service._roots.require_live(
+                    current["root_id"], principal_hash=_principal_hash("full-token")
+                )
+                again, = client.get(path, params=params).json()["data"]["roots"]
+                self.assertEqual(again["root_id"], current["root_id"])
 
     def test_default_list_reclaims_closed_semantic_windows_after_retention(self):
         from computer_controller.core import lifespan
