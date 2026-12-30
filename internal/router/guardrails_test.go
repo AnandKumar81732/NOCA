@@ -7,15 +7,30 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
 
 type guardrailCalls struct {
 	upstream atomic.Int32
-	checks   atomic.Int32
-	input    atomic.Value
+	mu       sync.Mutex
+	inputs   []string
+}
+
+func (c *guardrailCalls) recordInput(input string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inputs = append(c.inputs, input)
+}
+
+func (c *guardrailCalls) takeInputs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	inputs := c.inputs
+	c.inputs = nil
+	return inputs
 }
 
 func newGuardrailsTestProxy(t *testing.T, calls *guardrailCalls) *Proxy {
@@ -36,7 +51,6 @@ func newGuardrailsTestProxy(t *testing.T, calls *guardrailCalls) *Proxy {
 	}))
 	t.Cleanup(upstream.Close)
 	guardrails := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.checks.Add(1)
 		if r.URL.Path != "/v1/checks" {
 			t.Errorf("guardrails path = %q", r.URL.Path)
 		}
@@ -58,7 +72,7 @@ func newGuardrailsTestProxy(t *testing.T, calls *guardrailCalls) *Proxy {
 			return
 		}
 		input := body.Messages[0].Content
-		calls.input.Store(input)
+		calls.recordInput(input)
 		status := testGuardrailsStatus(input)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": status, "content": input})
 	}))
@@ -80,47 +94,50 @@ func TestGuardrailsPreflight(t *testing.T) {
 		name, path, body string
 		wantCode         int
 		wantUpstream     int32
-		wantCheck        int32
-		wantInput        string
+		wantInputs       []string
 	}{
-		{"chat allowed", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`, 200, 1, 1, "hello"},
-		{"chat blocked", "/v1/chat/completions", `{"model":"alias","stream":true,"messages":[{"role":"user","content":"block me"}]}`, 403, 0, 1, "block me"},
-		{"responses allowed", "/v1/responses", `{"model":"alias","input":[{"role":"user","content":[{"type":"input_text","text":"responses hello"}]}]}`, 200, 1, 1, "responses hello"},
-		{"responses blocked", "/v1/responses", `{"model":"alias","input":"block me"}`, 403, 0, 1, "block me"},
-		{"legacy allowed", "/v1/completions", `{"model":"alias","prompt":"hello"}`, 200, 1, 1, "hello"},
-		{"legacy blocked", "/v1/completions", `{"model":"alias","prompt":"block me","stream":true}`, 403, 0, 1, "block me"},
-		{"legacy messages", "/v1/completions", `{"model":"alias","messages":[{"role":"user","content":"block me"}]}`, 403, 0, 1, "block me"},
-		{"legacy messages allowed", "/v1/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`, 200, 1, 1, "hello"},
-		{"legacy batch", "/v1/completions", `{"model":"alias","prompt":["first","block me"]}`, 403, 0, 1, "first\nblock me"},
-		{"legacy suffix", "/v1/completions", `{"model":"alias","prompt":"first","suffix":"block me"}`, 403, 0, 1, "first\nblock me"},
-		{"legacy modified", "/v1/completions", `{"model":"alias","prompt":"modify me"}`, 503, 0, 1, "modify me"},
-		{"legacy token IDs", "/v1/completions", `{"model":"alias","prompt":[1,2]}`, 400, 0, 0, ""},
-		{"legacy mixed batch", "/v1/completions", `{"model":"alias","prompt":["ok",null]}`, 400, 0, 0, ""},
-		{"legacy empty batch", "/v1/completions", `{"model":"alias","prompt":[]}`, 400, 0, 0, ""},
-		{"legacy missing input", "/v1/completions", `{"model":"alias"}`, 400, 0, 0, ""},
-		{"legacy ambiguous", "/v1/completions", `{"model":"alias","prompt":"hello","messages":[]}`, 400, 0, 0, ""},
-		{"legacy unsupported input", "/v1/completions", `{"model":"alias","prompt":"hello","input":"other"}`, 400, 0, 0, ""},
-		{"legacy invalid suffix", "/v1/completions", `{"model":"alias","prompt":"hello","suffix":[1]}`, 400, 0, 0, ""},
-		{"legacy suffix with messages", "/v1/completions", `{"model":"alias","messages":[],"suffix":"hello"}`, 400, 0, 0, ""},
-		{"modified rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"modify me"}]}`, 503, 0, 1, "modify me"},
-		{"multimodal rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a"}}]}]}`, 400, 0, 0, ""},
-		{"probe bypass", "/v1/chat/completions", `{"model":"noca/_probe","messages":[]}`, 200, 0, 0, ""},
-		{"legacy probe", "/v1/completions", `{"model":"noca/_probe","prompt":"block me"}`, 200, 0, 0, ""},
-		{"parser", "/v1/completions", `{"model":"parser","image":"fixture"}`, 200, 1, 0, ""},
-		{"embeddings", "/v1/embeddings", `{"model":"alias","input":"hello"}`, 200, 1, 0, ""},
-		{"tool continuation", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"tool","content":"result"}]}`, 200, 1, 0, ""},
-		{"chat streaming", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}],"stream":true}`, 200, 1, 1, "hello"},
-		{"responses streaming", "/v1/responses", `{"model":"alias","input":"hello","stream":true}`, 200, 1, 1, "hello"},
-		{"legacy streaming", "/v1/completions", `{"model":"alias","prompt":["hello","world"],"stream":true}`, 200, 1, 1, "hello\nworld"},
+		{"chat allowed", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`, 200, 1, []string{"hello"}},
+		{"chat blocked", "/v1/chat/completions", `{"model":"alias","stream":true,"messages":[{"role":"user","content":"block me"}]}`, 403, 0, []string{"block me"}},
+		{"responses allowed", "/v1/responses", `{"model":"alias","input":[{"role":"user","content":[{"type":"input_text","text":"responses hello"}]}]}`, 200, 1, []string{"responses hello"}},
+		{"responses blocked", "/v1/responses", `{"model":"alias","input":"block me"}`, 403, 0, []string{"block me"}},
+		{"legacy allowed", "/v1/completions", `{"model":"alias","prompt":"hello"}`, 200, 1, []string{"hello"}},
+		{"legacy blocked", "/v1/completions", `{"model":"alias","prompt":"block me","stream":true}`, 403, 0, []string{"block me"}},
+		{"legacy messages", "/v1/completions", `{"model":"alias","messages":[{"role":"user","content":"block me"}]}`, 403, 0, []string{"block me"}},
+		{"legacy messages allowed", "/v1/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}]}`, 200, 1, []string{"hello"}},
+		{"legacy blocked first", "/v1/completions", `{"model":"alias","prompt":["block me","last"]}`, 403, 0, []string{"block me"}},
+		{"legacy blocked last", "/v1/completions", `{"model":"alias","prompt":["first","block me"]}`, 403, 0, []string{"first", "block me"}},
+		{"legacy blocked stream", "/v1/completions", `{"model":"alias","prompt":["first","block me","last"],"stream":true}`, 403, 0, []string{"first", "block me"}},
+		{"legacy batch modified", "/v1/completions", `{"model":"alias","prompt":["first","modify me"]}`, 503, 0, []string{"first", "modify me"}},
+		{"legacy allowed batch suffix", "/v1/completions", `{"model":"alias","prompt":["first","last"],"suffix":"tail"}`, 200, 1, []string{"first\ntail", "last\ntail"}},
+		{"legacy batch suffix", "/v1/completions", `{"model":"alias","prompt":["block me","last"],"suffix":"tail"}`, 403, 0, []string{"block me\ntail"}},
+		{"legacy suffix", "/v1/completions", `{"model":"alias","prompt":"prefix","suffix":"block me"}`, 403, 0, []string{"prefix\nblock me"}},
+		{"legacy modified", "/v1/completions", `{"model":"alias","prompt":"modify me"}`, 503, 0, []string{"modify me"}},
+		{"legacy token IDs", "/v1/completions", `{"model":"alias","prompt":[1,2]}`, 400, 0, nil},
+		{"legacy mixed batch", "/v1/completions", `{"model":"alias","prompt":["ok",null]}`, 400, 0, nil},
+		{"legacy empty batch", "/v1/completions", `{"model":"alias","prompt":[]}`, 400, 0, nil},
+		{"legacy missing input", "/v1/completions", `{"model":"alias"}`, 400, 0, nil},
+		{"legacy ambiguous", "/v1/completions", `{"model":"alias","prompt":"hello","messages":[]}`, 400, 0, nil},
+		{"legacy unsupported input", "/v1/completions", `{"model":"alias","prompt":"hello","input":"other"}`, 400, 0, nil},
+		{"legacy invalid suffix", "/v1/completions", `{"model":"alias","prompt":"hello","suffix":[1]}`, 400, 0, nil},
+		{"legacy suffix with messages", "/v1/completions", `{"model":"alias","messages":[],"suffix":"hello"}`, 400, 0, nil},
+		{"modified rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"modify me"}]}`, 503, 0, []string{"modify me"}},
+		{"multimodal rejected", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a"}}]}]}`, 400, 0, nil},
+		{"probe bypass", "/v1/chat/completions", `{"model":"noca/_probe","messages":[]}`, 200, 0, nil},
+		{"legacy probe", "/v1/completions", `{"model":"noca/_probe","prompt":"block me"}`, 200, 0, nil},
+		{"parser", "/v1/completions", `{"model":"parser","image":"fixture"}`, 200, 1, nil},
+		{"embeddings", "/v1/embeddings", `{"model":"alias","input":"hello"}`, 200, 1, nil},
+		{"tool continuation", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"tool","content":"result"}]}`, 200, 1, nil},
+		{"chat streaming", "/v1/chat/completions", `{"model":"alias","messages":[{"role":"user","content":"hello"}],"stream":true}`, 200, 1, []string{"hello"}},
+		{"responses streaming", "/v1/responses", `{"model":"alias","input":"hello","stream":true}`, 200, 1, []string{"hello"}},
+		{"legacy streaming", "/v1/completions", `{"model":"alias","prompt":["hello","world"],"stream":true}`, 200, 1, []string{"hello", "world"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			calls.upstream.Store(0)
-			calls.checks.Store(0)
-			calls.input.Store("")
 			response := postJSON(proxy, tc.path, tc.body)
-			if response.Code != tc.wantCode || calls.upstream.Load() != tc.wantUpstream || calls.checks.Load() != tc.wantCheck || calls.input.Load() != tc.wantInput {
-				t.Fatalf("code=%d upstream=%d checks=%d input=%q body=%s", response.Code, calls.upstream.Load(), calls.checks.Load(), calls.input.Load(), response.Body.String())
+			inputs := calls.takeInputs()
+			if response.Code != tc.wantCode || calls.upstream.Load() != tc.wantUpstream || !slices.Equal(inputs, tc.wantInputs) {
+				t.Fatalf("code=%d upstream=%d inputs=%q want inputs=%q body=%s", response.Code, calls.upstream.Load(), inputs, tc.wantInputs, response.Body.String())
 			}
 			assertGuardrailsStream(t, tc.body, response)
 		})
@@ -142,10 +159,11 @@ func assertGuardrailsStream(t *testing.T, body string, response *httptest.Respon
 }
 
 func testGuardrailsStatus(input string) string {
-	if strings.Contains(input, "block") {
+	// Exact decisions expose accidental concatenation of independent prompts.
+	switch input {
+	case "block me", "prefix\nblock me", "block me\ntail":
 		return "blocked"
-	}
-	if strings.Contains(input, "modify") {
+	case "modify me":
 		return "modified"
 	}
 	return "passed"
@@ -225,25 +243,25 @@ func TestGuardrailsDoesNotFollowRedirect(t *testing.T) {
 }
 
 func TestGuardrailsUserInputIncludesHistory(t *testing.T) {
-	chat, found, err := guardrailsUserInput("/v1/chat/completions", map[string]any{
+	chat, err := guardrailsUserInputs("/v1/chat/completions", map[string]any{
 		"messages": []any{
 			map[string]any{"role": "user", "content": "first user request"},
 			map[string]any{"role": "assistant", "content": "answer"},
 			map[string]any{"role": "user", "content": "second user request"},
 		},
 	})
-	if err != nil || !found || chat != "first user request\nsecond user request" {
-		t.Fatalf("chat input = %q, found = %t, err = %v", chat, found, err)
+	if err != nil || len(chat.prompts) != 1 || chat.prompts[0] != "first user request\nsecond user request" {
+		t.Fatalf("chat input = %q, err = %v", chat.prompts, err)
 	}
-	responses, found, err := guardrailsUserInput("/v1/responses", map[string]any{
+	responses, err := guardrailsUserInputs("/v1/responses", map[string]any{
 		"input": []any{
 			map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "first"}}},
 			map[string]any{"type": "function_call_output", "output": "tool result"},
 			map[string]any{"role": "user", "content": "second"},
 		},
 	})
-	if err != nil || !found || responses != "first\nsecond" {
-		t.Fatalf("responses input = %q, found = %t, err = %v", responses, found, err)
+	if err != nil || len(responses.prompts) != 1 || responses.prompts[0] != "first\nsecond" {
+		t.Fatalf("responses input = %q, err = %v", responses.prompts, err)
 	}
 }
 

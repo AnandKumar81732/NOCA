@@ -52,15 +52,32 @@ func (p *Proxy) guardInference(w http.ResponseWriter, r *http.Request, body []by
 // Requests without a user message (for example, tool continuations) are outside
 // the input-rail scope. Output and tool-result rails are not implemented here.
 func (p *Proxy) checkGuardrails(w http.ResponseWriter, r *http.Request, payload map[string]any, cfg GuardrailsConfig, decoded bool) bool {
-	input, found, err := guardrailsUserInput(r.URL.Path, payload)
+	inputs, err := guardrailsUserInputs(r.URL.Path, payload)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "guardrail_input_unsupported", err.Error())
 		return false
 	}
-	if !found || (!decoded && strings.TrimSpace(input) == "") {
-		return true
+
+	// The provider processes each prompt independently. Check them in order
+	// under one deadline and forward the batch only after every check passes.
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(cfg.TimeoutSeconds)*time.Second)
+	defer cancel()
+	for _, input := range inputs.prompts {
+		if inputs.suffix != "" {
+			input += "\n" + inputs.suffix
+		}
+		if !decoded && strings.TrimSpace(input) == "" {
+			continue
+		}
+		if !p.checkGuardrailInput(ctx, w, cfg, input) {
+			return false
+		}
 	}
-	status, err := p.runGuardrailsCheck(r.Context(), cfg, input)
+	return true
+}
+
+func (p *Proxy) checkGuardrailInput(ctx context.Context, w http.ResponseWriter, cfg GuardrailsConfig, input string) bool {
+	status, err := p.runGuardrailsCheck(ctx, cfg, input)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "guardrail_unavailable", "input guardrail check failed")
 		return false
@@ -76,7 +93,7 @@ func (p *Proxy) checkGuardrails(w http.ResponseWriter, r *http.Request, payload 
 	return false
 }
 
-func (p *Proxy) runGuardrailsCheck(parent context.Context, cfg GuardrailsConfig, input string) (string, error) {
+func (p *Proxy) runGuardrailsCheck(ctx context.Context, cfg GuardrailsConfig, input string) (string, error) {
 	requestBody, err := json.Marshal(map[string]any{
 		"model":      cfg.Model,
 		"messages":   []map[string]string{{"role": "user", "content": input}},
@@ -85,8 +102,6 @@ func (p *Proxy) runGuardrailsCheck(parent context.Context, cfg GuardrailsConfig,
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Duration(cfg.TimeoutSeconds)*time.Second)
-	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.URL, "/")+"/v1/checks", bytes.NewReader(requestBody))
 	if err != nil {
 		return "", err
@@ -140,50 +155,58 @@ func decodeGuardrailsResult(reader io.Reader, input string, limit int64) (string
 	return strings.ToLower(*result.Status.value), nil
 }
 
-func guardrailsUserInput(path string, payload map[string]any) (string, bool, error) {
+type guardrailInputs struct {
+	prompts []string
+	// Keep the shared suffix separate so a large suffix is only copied one prompt at a time.
+	suffix string
+}
+
+func guardrailsUserInputs(path string, payload map[string]any) (guardrailInputs, error) {
 	// Parser requests are handled separately before inference forwarding.
 	switch path {
 	case "/v1/embeddings":
-		return "", false, nil
+		return guardrailInputs{}, nil
 	case "/v1/chat/completions":
-		return chatUserInput(payload["messages"])
+		return conversationInput(chatUserInput(payload["messages"]))
 	case "/v1/responses":
-		return responsesUserInput(payload["input"])
+		return conversationInput(responsesUserInput(payload["input"]))
 	case "/v1/completions":
-		return completionsUserInput(payload)
+		return completionsUserInputs(payload)
 	default:
-		return "", false, errors.New("unsupported inference path for input guardrails")
+		return guardrailInputs{}, errors.New("unsupported inference path for input guardrails")
 	}
 }
 
-func completionsUserInput(payload map[string]any) (string, bool, error) {
+// User messages within one conversation share a single policy decision.
+func conversationInput(text string, found bool, err error) (guardrailInputs, error) {
+	if err != nil || !found {
+		return guardrailInputs{}, err
+	}
+	return guardrailInputs{prompts: []string{text}}, nil
+}
+
+func completionsUserInputs(payload map[string]any) (guardrailInputs, error) {
 	prompt, hasPrompt := payload["prompt"]
 	messages, hasMessages := payload["messages"]
 	if _, hasInput := payload["input"]; hasInput || hasPrompt == hasMessages {
-		return "", false, errors.New("completions require either prompt or messages as the only input")
+		return guardrailInputs{}, errors.New("completions require either prompt or messages as the only input")
 	}
 	if hasMessages {
 		if payload["suffix"] != nil {
-			return "", false, errors.New("completion suffix requires a prompt")
+			return guardrailInputs{}, errors.New("completion suffix requires a prompt")
 		}
-		return chatUserInput(messages)
+		return conversationInput(chatUserInput(messages))
 	}
 
 	texts, err := completionPrompts(prompt)
 	if err != nil {
-		return "", false, err
+		return guardrailInputs{}, err
 	}
-	if raw := payload["suffix"]; raw != nil {
-		suffix, ok := raw.(string)
-		if !ok {
-			return "", false, errors.New("completion suffix must be text")
-		}
-		if suffix != "" {
-			texts = append(texts, suffix)
-		}
+	suffix, ok := payload["suffix"].(string)
+	if !ok && payload["suffix"] != nil {
+		return guardrailInputs{}, errors.New("completion suffix must be text")
 	}
-	// As with chat history, evaluate the complete text in a single check.
-	return strings.Join(texts, "\n"), true, nil
+	return guardrailInputs{prompts: texts, suffix: suffix}, nil
 }
 
 func completionPrompts(prompt any) ([]string, error) {

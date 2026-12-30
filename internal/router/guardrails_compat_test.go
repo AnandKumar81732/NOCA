@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -43,21 +44,24 @@ func tokenConfig(t *testing.T, base Config, ranks string) (Config, string) {
 
 func TestGuardrailsTokenCompatibility(t *testing.T) {
 	for _, tc := range []struct {
-		name, prompt, input, forward string
-		code                         int
+		name, prompt string
+		inputs       []string
+		forward      string
+		code         int
 	}{
-		{"whitespace", "[1]", " ", `" "`, 200},
-		{"sequence", "[0,1,2]", "Hello world", `"Hello world"`, 200},
-		{"batch", "[[0],[4,5]]", "Hello\n雪", `["Hello","雪"]`, 200},
-		{"blocked", "[3]", "block me", "", 403},
-		{"unknown", "[0,9]", "", "", 400},
-		{"mixed batch", "[[0],2]", "", "", 400},
-		{"empty sequence", "[[0],[]]", "", "", 400},
-		{"invalid utf8", "[4]", "", "", 400},
-		{"null token", "[0,null]", "", "", 400},
-		{"negative", "[-1]", "", "", 400},
-		{"overflow", "[4294967296]", "", "", 400},
-		{"fraction", "[1.00000000000000001]", "", "", 400},
+		{"whitespace", "[1]", []string{" "}, `" "`, 200},
+		{"sequence", "[0,1,2]", []string{"Hello world"}, `"Hello world"`, 200},
+		{"batch", "[[0],[4,5]]", []string{"Hello", "雪"}, `["Hello","雪"]`, 200},
+		{"blocked batch", "[[0],[3]]", []string{"Hello", "block me"}, "", 403},
+		{"blocked", "[3]", []string{"block me"}, "", 403},
+		{"unknown", "[0,9]", nil, "", 400},
+		{"mixed batch", "[[0],2]", nil, "", 400},
+		{"empty sequence", "[[0],[]]", nil, "", 400},
+		{"invalid utf8", "[4]", nil, "", 400},
+		{"null token", "[0,null]", nil, "", 400},
+		{"negative", "[-1]", nil, "", 400},
+		{"overflow", "[4294967296]", nil, "", 400},
+		{"fraction", "[1.00000000000000001]", nil, "", 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls guardrailCalls
@@ -80,19 +84,15 @@ func TestGuardrailsTokenCompatibility(t *testing.T) {
 			if w.Code != tc.code {
 				t.Fatalf("status %d, want %d", w.Code, tc.code)
 			}
-			assertTokenCalls(t, &calls, tc.input, tc.forward, model.Load())
+			assertTokenCalls(t, &calls, tc.inputs, tc.forward, model.Load())
 		})
 	}
 }
 
-func assertTokenCalls(t *testing.T, calls *guardrailCalls, input, forward string, model any) {
+func assertTokenCalls(t *testing.T, calls *guardrailCalls, inputs []string, forward string, model any) {
 	t.Helper()
-	if input == "" {
-		if calls.checks.Load() != 0 {
-			t.Fatal("unexpected policy call")
-		}
-	} else if calls.checks.Load() != 1 || calls.input.Load() != input {
-		t.Fatal("policy did not receive exact decoded prompt")
+	if got := calls.takeInputs(); !slices.Equal(got, inputs) {
+		t.Fatalf("policy inputs=%q, want %q", got, inputs)
 	}
 	if forward == "" {
 		if calls.upstream.Load() != 0 {
@@ -108,7 +108,7 @@ func TestGuardrailsLargeEcho(t *testing.T) {
 	proxy := newGuardrailsTestProxy(t, &calls)
 	text := strings.Repeat("a", 1<<20)
 	w := postJSON(proxy, "/v1/completions", `{"model":"alias","prompt":"`+text+`"}`)
-	if w.Code != 200 || calls.input.Load() != text || calls.checks.Load() != 1 || calls.upstream.Load() != 1 {
+	if w.Code != 200 || !slices.Equal(calls.takeInputs(), []string{text}) || calls.upstream.Load() != 1 {
 		t.Fatalf("full approved input should be forwarded once, status=%d", w.Code)
 	}
 }
@@ -129,7 +129,7 @@ func TestGuardrailsTokenSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("[0]", 200)
-	if calls.input.Load() != "Hello" {
+	if !slices.Equal(calls.takeInputs(), []string{"Hello"}) {
 		t.Fatal("live vocabulary changed outside a reload")
 	}
 	// Even reusing a previously prepared snapshot must discard a removed binding.
@@ -140,7 +140,7 @@ func TestGuardrailsTokenSnapshot(t *testing.T) {
 	proxy.ReloadConfig(cfg)
 	request("[0]", 503)
 	request(`"still works"`, 200)
-	if calls.checks.Load() != 2 || calls.upstream.Load() != 2 {
+	if !slices.Equal(calls.takeInputs(), []string{"still works"}) || calls.upstream.Load() != 2 {
 		t.Fatal("unverified input was dispatched")
 	}
 }

@@ -2,9 +2,11 @@
 
 When you enable NeMo Guardrails, the router checks user text before forwarding Chat Completions, Responses, and legacy Completions requests to a model. The same checks apply to streaming requests. A `blocked` decision returns HTTP 403. If the check fails, changes the text, or is unavailable, the router returns HTTP 503. In both cases the model provider receives no request.
 
-For legacy `/v1/completions` requests to a chat model, send a `prompt` string, a non-empty array of prompt strings, or a chat-style `messages` array. The router joins batched prompts and any non-empty text `suffix` with newlines for one policy check. It preserves the text input format for the model. With checks enabled, the router returns HTTP 400 for mixed input formats or a `suffix` alongside `messages`. Image-only parser routes on this same endpoint remain outside the text policy.
+For legacy `/v1/completions` requests to a chat model, send a `prompt` string, a non-empty array of prompt strings, or a chat-style `messages` array. With checks enabled, the router returns HTTP 400 for mixed input formats or a `suffix` alongside `messages`. Image-only parser routes on this same endpoint remain outside the text policy.
 
 This initial integration checks text input only. It does not inspect model output, tool-call arguments, tool results, images, files, parser completions, or embeddings. Requests with non-text user content are rejected while the check is enabled. Requests with no user message (such as tool continuations) are not checked.
+
+The router checks each prompt in a batch separately, in order, using the same rules as a single prompt. For each check, it appends any non-empty `suffix` to that prompt after a newline. All checks share the configured guardrail timeout. If any prompt is blocked, the entire request returns HTTP 403. If a check fails or times out, the request returns HTTP 503. The provider receives the batch once, only after all checks pass.
 
 ## Legacy token IDs
 
@@ -20,7 +22,7 @@ tokenizers:
 
 The router reads the local file at startup or when it reloads `router.yaml`. It makes no network call to decode tokens. Each file must be a regular file up to 16 MiB with one base64 byte sequence and its decimal ID per line. Use the provider’s ordinary mergeable ranks only. Keep special and reserved IDs out of the table. After changing the vocabulary, update its checksum and reload the configuration.
 
-A single array of IDs becomes one string. A batch of arrays becomes an array of strings. The router checks the decoded text and any suffix together, then sends the approved **text** to the provider. The provider may tokenize it differently, affecting token counts or log probabilities. Workloads that depend on exact token boundaries should account for this behavior.
+A single array of IDs becomes one string. A batch of arrays becomes an array of strings. The router checks each decoded prompt with its suffix, then sends the approved **text** to the provider. The provider may tokenize it differently, affecting token counts or log probabilities. Workloads that depend on exact token boundaries should account for this behavior.
 
 - Missing mappings, unknown IDs, non-integers, empty sequences and invalid UTF-8 return HTTP 400. The decoded request must fit the router’s 25 MiB request limit.
 - An unreadable, malformed or mismatched configured vocabulary returns HTTP 503 for token prompts. Ordinary text requests still receive their usual checks.
