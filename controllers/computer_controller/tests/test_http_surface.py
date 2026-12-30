@@ -37,20 +37,27 @@ from computer_controller.contracts.outcomes import (
     CleanupStatus,
     ResourceEpochTransition,
 )
-from computer_controller.contracts.roots import RootListData, RootQuery
+from computer_controller.contracts.roots import RootCapability, RootListData, RootQuery
 from computer_controller.contracts.scalars import Lane, LeaseMode, RootKind
 from computer_controller.contracts.states import (
     ActiveWindowScope,
     DesktopScope,
+    RetainedSemanticObserveData,
     SemanticObserveRequest,
+    VisualCaptureData,
     VisualCaptureQuery,
 )
 from computer_controller.contracts.testing.builders import (
+    build_native_root,
     build_outcome,
     build_root,
     build_root_record,
+    build_semantic_state,
+    build_visual_state,
 )
+from computer_controller.contracts.workers import AxCommand, AxEnumerateRootsResult
 from computer_controller.core.identities import identity_authority
+from computer_controller.core.scheduler import SchedulerRejected
 from computer_controller.services.canonical_adapters import canonical_action_transaction
 from computer_controller.services.http_surface import (
     HttpCapabilityUnavailable,
@@ -781,6 +788,127 @@ class HttpAdmissionTests(unittest.TestCase):
         self.assertEqual(response.json()["error"]["code"], "internal_error")
         self.assertNotIn("sensitive", response.text)
         self.assertEqual(response.headers["x-request-id"], response.json()["request_id"])
+
+    def _observation_client(self):
+        # Keep the real registry and scheduler without starting native providers.
+        with mock.patch("computer_controller.core.lifespan.platform"):
+            client = self.enterContext(TestClient(app, raise_server_exceptions=False))
+        client.headers["Authorization"] = "Bearer full-token"
+        service = client.app.state.http_service
+        service._visual_platform = AdapterPlatform.MACOS
+        service._visual_provider = "synthetic"
+        adapter = service._visual_adapter = mock.Mock()
+        window = build_native_root().model_copy(
+            update={"capabilities": [RootCapability.VISUAL_OBSERVE]}
+        )
+        adapter.enumerate_roots.return_value = AdapterEnumerateRootsResult(
+            provider_generation=1, roots=[window],
+        )
+        service._visual_capture = mock.Mock()
+        service._visual_capture.capture.return_value = VisualCaptureData(
+            state=build_visual_state(),
+        )
+        service._semantic_provider = "semantic-http-test"
+        service._semantic_worker = mock.Mock(generation=1)
+        desktop = build_native_root(2, kind=RootKind.DESKTOP).model_copy(
+            update={"provider": service._semantic_provider}
+        )
+        service._semantic_worker.send.return_value = mock.Mock(
+            ok=True, data=AxEnumerateRootsResult(provider_generation=1, roots=[desktop]),
+        )
+        service._semantic = mock.Mock()
+        service._semantic.observe.return_value = RetainedSemanticObserveData(
+            retained=True, state=build_semantic_state(),
+        )
+        return client, service
+
+    def test_screenshot_refreshes_only_visual_roots(self):
+        client, service = self._observation_client()
+        adapter = service._visual_adapter
+        geometry = adapter.get_screen_geometry.return_value.screen
+        geometry.displays = [mock.Mock(display_id="5")]
+        window, = client.get("/accessibility/windows").json()["data"]["roots"]
+        for params in ({}, {"display_id": "5"}, {"root_id": window["root_id"]}):
+            with self.subTest(params=params):
+                service._semantic_worker.send.reset_mock()
+                adapter.enumerate_roots.reset_mock()
+                response = client.get("/screenshot/", params=params)
+                self.assertEqual(response.status_code, 200)
+                adapter.enumerate_roots.assert_called_once()
+                query = adapter.enumerate_roots.call_args.args[0]
+                self.assertTrue(query.include_transient)
+                root = service._visual_capture.capture.call_args.kwargs["root"]
+                self.assertEqual(root.descriptor.provider, service._visual_provider)
+                service._semantic_worker.send.assert_not_called()
+
+    def test_screenshot_cannot_reuse_cached_root_on_visual_failure(self):
+        client, service = self._observation_client()
+        window, = client.get("/accessibility/windows").json()["data"]["roots"]
+        service._visual_adapter.enumerate_roots.side_effect = RuntimeError("offline")
+        with self.assertLogs("computer_controller.services.http_surface", "WARNING"):
+            response = client.get("/screenshot/", params={"root_id": window["root_id"]})
+        self.assertEqual(response.status_code, 422)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "unsupported_capability")
+        self.assertEqual(error["details"]["capability"], "visual_root_discovery")
+        service._visual_capture.capture.assert_not_called()
+
+    def test_accessibility_routes_still_refresh_both_providers(self):
+        client, service = self._observation_client()
+        response = client.get("/accessibility/roots")
+        self.assertCountEqual(
+            [item["provider"] for item in response.json()["data"]["roots"]],
+            [service._visual_provider, service._semantic_provider],
+        )
+        response = client.post(
+            "/accessibility/snapshot", json={"scope": {"type": "desktop"}}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(service._visual_adapter.enumerate_roots.call_count, 2)
+        self.assertEqual(service._semantic_worker.send.call_count, 2)
+        request = service._semantic_worker.send.call_args.args[0]
+        self.assertEqual(request.command, AxCommand.ENUMERATE_ROOTS)
+        self.assertTrue(request.payload.include_transient)
+
+    def test_screenshot_never_falls_back_from_semantic_or_stale_root(self):
+        client, service = self._observation_client()
+        roots = client.get("/accessibility/roots").json()["data"]["roots"]
+        ids = {root["provider"]: root["root_id"] for root in roots}
+        response = client.get(
+            "/screenshot/", params={"root_id": ids[service._semantic_provider]}
+        )
+        self.assertEqual(response.status_code, 404)
+        service._visual_adapter.enumerate_roots.return_value = AdapterEnumerateRootsResult(
+            provider_generation=1, roots=[],
+        )
+        response = client.get(
+            "/screenshot/", params={"root_id": ids[service._visual_provider]}
+        )
+        self.assertEqual(response.status_code, 410)
+        service._visual_capture.capture.assert_not_called()
+
+    def test_screenshot_preserves_scheduler_refusal_before_capture(self):
+        client, service = self._observation_client()
+        for status, code, details, retryable in (
+            (504, ErrorCode.DEADLINE_EXCEEDED, {"deadline_ms": 100, "elapsed_ms": 100}, True),
+            (409, ErrorCode.RESOURCE_CONFLICT, {"resource_keys": ["window:test"]}, False),
+        ):
+            error = build_error(
+                code=code, message="Scheduler refused capture.", details=details,
+                retryable=retryable,
+            )
+            with (
+                self.subTest(code=code),
+                mock.patch.object(
+                    service._scheduler, "acquire", side_effect=SchedulerRejected(error)
+                ),
+                mock.patch.object(service._scheduler, "release") as release,
+            ):
+                response = client.get("/screenshot/")
+                release.assert_not_called()
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.json()["error"], error.to_wire())
+        service._visual_capture.capture.assert_not_called()
 
     def test_missing_screenshot_root_is_typed_and_not_retryable(self):
         with TestClient(app) as client:

@@ -100,6 +100,15 @@ the default; JPEG is also supported. Its default deadline is 10,000 ms, bounded
 to 100–30,000 ms. `/screenshot/screen` reports virtual-screen and per-display
 geometry in desktop pixels. Multi-display bounds may have negative origins.
 
+Screenshots refresh only visual roots, so an unrelated app that stops answering
+accessibility requests no longer blocks capture. If the scheduler cannot grant
+access before the deadline, the controller returns HTTP 504 with
+`deadline_exceeded` and `retryable=true`.
+
+On macOS, a screenshot can succeed even when the controller cannot confirm
+keyboard focus. In that case, take a new screenshot after focus stabilizes
+before sending keyboard input based on a desktop capture.
+
 The returned `data.state` includes image disposition, geometry, backend, cursor
 metadata, and its state header. Small images use base64 inline payloads; larger
 images use a bounded artifact reference. Fetch an artifact through authenticated

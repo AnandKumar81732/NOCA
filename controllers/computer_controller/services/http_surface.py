@@ -43,6 +43,7 @@ from computer_controller.contracts.workers import (
     AxRequestEnvelope,
 )
 from computer_controller.core.resource_lifecycle import root_resource_key
+from computer_controller.core.scheduler import SchedulerRejected
 from computer_controller.core.semantic import (
     SemanticContinuationError,
     SemanticLiveReadUnsupported,
@@ -263,11 +264,14 @@ class Phase1HttpApplicationService:
                     ErrorCode.VALIDATION_ERROR, "The requested display does not exist.",
                     {"fields": ["query.display_id"]}, retryable=False,
                 )
+        # Screenshots only accept visual roots. A stalled accessibility app
+        # must not consume the capture deadline before we acquire the lease.
         refreshed = self._refresh_roots(
             RootQuery(include_transient=True, limit=500),
             principal_hash=principal_hash,
             absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
             cancellation=cancellation,
+            include_semantic=False,
         )
         if self._visual_provider not in refreshed:
             raise HttpCapabilityUnavailable(
@@ -296,24 +300,31 @@ class Phase1HttpApplicationService:
             ) from None
         resource_key = root_resource_key(root)
         request_id = self._identities.new_request_id()
-        lease = self._scheduler.acquire(
-            LeaseRequest(
-                contract_version=CONTRACT_VERSION,
-                request_id=request_id,
-                principal_hash=principal_hash,
-                claims=[
-                    ResourceClaim(
-                        resource_key=resource_key,
-                        mode=LeaseMode.READ,
-                        epoch_policy=EpochPolicy.IGNORE_FOR_READ,
-                        mutation=False,
-                    )
-                ],
-                absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
-                cancellation_id=cancellation.cancellation_id,
-            ),
-            cancellation,
+        lease_request = LeaseRequest(
+            contract_version=CONTRACT_VERSION,
+            request_id=request_id,
+            principal_hash=principal_hash,
+            claims=[
+                ResourceClaim(
+                    resource_key=resource_key,
+                    mode=LeaseMode.READ,
+                    epoch_policy=EpochPolicy.IGNORE_FOR_READ,
+                    mutation=False,
+                )
+            ],
+            absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+            cancellation_id=cancellation.cancellation_id,
         )
+        try:
+            lease = self._scheduler.acquire(lease_request, cancellation)
+        except SchedulerRejected as exc:
+            error = exc.error
+            raise HttpSurfaceRefusal(
+                error.code,
+                error.message,
+                error.details.model_dump(exclude_unset=True),
+                retryable=error.retryable,
+            ) from None
         primary_failed = False
         try:
             epoch = next(
@@ -410,6 +421,7 @@ class Phase1HttpApplicationService:
         principal_hash: str,
         absolute_deadline_monotonic_ns: int,
         cancellation,
+        include_semantic: bool = True,
     ) -> frozenset[str]:
         refreshed: set[str] = set()
         pid = None if isinstance(query.pid, UnsetType) else query.pid
@@ -450,6 +462,8 @@ class Phase1HttpApplicationService:
                     cancellation=cancellation,
                 )
                 refreshed.add(self._visual_provider)
+        if not include_semantic:
+            return frozenset(refreshed)
         if self._semantic_worker is not None and self._semantic_provider is not None:
             request_id = self._identities.new_request_id()
             try:

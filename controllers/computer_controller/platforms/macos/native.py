@@ -25,6 +25,8 @@ from computer_controller.core.visual_transforms import round_coordinate
 
 MAX_DISPLAYS = 64
 MAX_CAPTURE_PIXELS = 100_000_000
+_CAPTURE_FOCUS_LIMIT_NS = 1_000_000_000
+_AX_MIN_TIMEOUT_NS = 1_000_000
 MACOS_ROUNDING = RoundingRule.NEAREST_HALF_AWAY_FROM_ZERO
 
 
@@ -526,38 +528,36 @@ class PyObjCMacNativeApi:
             float(image.size().width), float(image.size().height),
         )
 
+    def _focus_attribute(
+        self, element: object, name: str, deadline_ns: int,
+    ) -> tuple[int, object]:
+        # AX timeouts apply to each message, including the geometry fallback.
+        remaining_ns = deadline_ns - time.monotonic_ns()
+        if remaining_ns <= 0:
+            raise MacVisualUnavailable("ax_focus_timed_out")
+        timeout = max(_AX_MIN_TIMEOUT_NS, remaining_ns) / 1e9
+        if self._ax.AXUIElementSetMessagingTimeout(element, timeout) != self._ax.kAXErrorSuccess:
+            raise MacVisualUnavailable("ax_timeout_configuration_failed")
+        _check(deadline_ns, "ax_focus_timed_out")
+        result = self._ax.AXUIElementCopyAttributeValue(element, name, None)
+        _check(deadline_ns, "ax_focus_timed_out")
+        return result
+
     def focused_window(self, deadline_ns: int) -> tuple[int, int] | None:
         _check(deadline_ns)
         # NSWorkspace.frontmostApplication is cached until its run loop advances.
         # Query AX directly so preflight uses the actual current input recipient.
         system = self._ax.AXUIElementCreateSystemWide()
-        remaining = max(0.001, (deadline_ns - time.monotonic_ns()) / 1e9)
-        if self._ax.AXUIElementSetMessagingTimeout(system, remaining) != self._ax.kAXErrorSuccess:
-            raise MacVisualUnavailable("ax_timeout_configuration_failed")
-        _check(deadline_ns, "ax_focus_timed_out")
-        error, app = self._ax.AXUIElementCopyAttributeValue(system, "AXFocusedApplication", None)
-        _check(deadline_ns, "ax_focus_timed_out")
+        error, app = self._focus_attribute(system, "AXFocusedApplication", deadline_ns)
         if error != self._ax.kAXErrorSuccess or app is None:
             return None
         error, pid = self._ax.AXUIElementGetPid(app, None)
         if error != self._ax.kAXErrorSuccess or pid <= 0:
             return None
-        remaining = max(0.001, (deadline_ns - time.monotonic_ns()) / 1e9)
-        timeout_error = self._ax.AXUIElementSetMessagingTimeout(app, remaining)
-        if timeout_error != self._ax.kAXErrorSuccess:
-            raise MacVisualUnavailable("ax_timeout_configuration_failed")
-        _check(deadline_ns, "ax_focus_timed_out")
-        error, window = self._ax.AXUIElementCopyAttributeValue(app, "AXFocusedWindow", None)
-        _check(deadline_ns, "ax_focus_timed_out")
-        if error != 0 or window is None:
+        error, window = self._focus_attribute(app, "AXFocusedWindow", deadline_ns)
+        if error != self._ax.kAXErrorSuccess or window is None:
             return None
-        remaining = max(0.001, (deadline_ns - time.monotonic_ns()) / 1e9)
-        timeout_error = self._ax.AXUIElementSetMessagingTimeout(window, remaining)
-        if timeout_error != self._ax.kAXErrorSuccess:
-            raise MacVisualUnavailable("ax_timeout_configuration_failed")
-        _check(deadline_ns, "ax_focus_timed_out")
-        error, number = self._ax.AXUIElementCopyAttributeValue(window, "AXWindowNumber", None)
-        _check(deadline_ns, "ax_focus_timed_out")
+        error, number = self._focus_attribute(window, "AXWindowNumber", deadline_ns)
         if error == self._ax.kAXErrorSuccess and number is not None:
             return pid, int(number)
 
@@ -585,12 +585,7 @@ class PyObjCMacNativeApi:
     ) -> MacRect | None:
         values: list[object] = []
         for attribute in ("AXPosition", "AXSize"):
-            error, value = self._ax.AXUIElementCopyAttributeValue(
-                window,
-                attribute,
-                None,
-            )
-            _check(deadline_ns, "ax_focus_timed_out")
+            error, value = self._focus_attribute(window, attribute, deadline_ns)
             if error != self._ax.kAXErrorSuccess or value is None:
                 return None
             values.append(value)
@@ -829,8 +824,18 @@ class MacVisualNative:
         ), None)
 
     def _capture_focus_identity(self, deadline_ns: int) -> str | None:
+        # Focus is optional for capture. Reserve most of the remaining time
+        # for the image and state, even on short requests.
+        now = time.monotonic_ns()
+        budget_ns = min(_CAPTURE_FOCUS_LIMIT_NS, (deadline_ns - now) // 4)
+        if budget_ns < _AX_MIN_TIMEOUT_NS:
+            _check(deadline_ns)
+            return None
+        focus_deadline_ns = now + budget_ns
         try:
-            return self.focused_window_identity(deadline_ns)
+            identity = self.focused_window_identity(focus_deadline_ns)
+            _check(focus_deadline_ns, "ax_focus_timed_out")
+            return identity
         except MacVisualUnavailable:
             # AX may be unavailable even when screen recording works. Keep the
             # image usable, but do not authorize desktop-grounded keyboard input.
@@ -913,14 +918,18 @@ class MacVisualNative:
         else:
             image.save(output, "PNG")
         _check(deadline_ns)
+        completed_at = _now()
+        focused_window = focused_before
+        if focused_window is not None and focused_window != self._capture_focus_identity(deadline_ns):
+            focused_window = None
         return MacCapture(
             output.getvalue(), media_type, image.width, image.height, bounds,
             scale, result_display, cursor.x, cursor.y, cursor.visible,
             cursor_composition.intersects_capture,
             cursor_composition.pixels_composited,
             cursor_composition.confirmed,
-            _now(),
-            focused_before if focused_before == self._capture_focus_identity(deadline_ns) else None,
+            completed_at,
+            focused_window,
         )
 
     @staticmethod

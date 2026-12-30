@@ -998,6 +998,62 @@ class MacAdapterTests(unittest.TestCase):
         captured = native.capture(deadline_ns=deadline(), media_type="image/png")
         self.assertIsNone(captured.focused_window)
 
+    def test_capture_keeps_image_when_initial_focus_times_out(self):
+        api = FakeMacApi()
+        with patch.object(time, "monotonic_ns", return_value=0) as clock:
+            def stall(deadline_ns):
+                clock.return_value = deadline_ns
+                raise MacVisualUnavailable("ax_focus_timed_out")
+
+            api.focused_window = mock.Mock(side_effect=stall)
+            captured = MacVisualNative(api).capture(
+                deadline_ns=10_000_000_000, media_type="image/png"
+            )
+        api.focused_window.assert_called_once()
+        self.assertLessEqual(clock.return_value, 1_000_000_000)
+        self.assertIsNone(captured.focused_window)
+        self.assertTrue(captured.image_bytes.startswith(b"\x89PNG"))
+
+    def test_capture_skips_second_lookup_without_initial_focus(self):
+        api = FakeMacApi()
+        api.focused_window = mock.Mock(return_value=None)
+        captured = MacVisualNative(api).capture(deadline_ns=deadline(), media_type="image/png")
+        api.focused_window.assert_called_once()
+        self.assertIsNone(captured.focused_window)
+
+    def test_capture_rejects_matching_focus_returned_after_short_budget(self):
+        _, _, api = self._focus_api(MacPermissionSnapshot(True, True, True, True))
+        with patch.object(time, "monotonic_ns", return_value=0) as clock:
+            def focus(deadline_ns):
+                if not api.capture_calls:
+                    clock.return_value = 100_000_000
+                else:
+                    clock.return_value = deadline_ns
+                return api.focus
+
+            api.focused_window = mock.Mock(side_effect=focus)
+            captured = MacVisualNative(api).capture(
+                deadline_ns=1_000_000_000, media_type="image/png"
+            )
+        first, second = api.focused_window.call_args_list
+        self.assertLessEqual(first.args[0], 250_000_000)
+        self.assertLessEqual(second.args[0] - 100_000_000, 225_000_000)
+        self.assertIsNone(captured.focused_window)
+
+    def test_capture_still_fails_if_focus_exhausts_request_deadline(self):
+        _, _, api = self._focus_api(MacPermissionSnapshot(True, True, True, True))
+        with patch.object(time, "monotonic_ns", return_value=0) as clock:
+            def focus(deadline_ns):
+                if api.capture_calls:
+                    clock.return_value = 1_000_000_000
+                    raise MacVisualUnavailable("ax_focus_timed_out")
+                return api.focus
+
+            api.focused_window = focus
+            with self.assertRaises(MacVisualUnavailable) as raised:
+                MacVisualNative(api).capture(deadline_ns=1_000_000_000, media_type="image/png")
+        self.assertEqual(raised.exception.reason, "deadline_expired")
+
     def test_keyboard_expected_focus_root_must_match_precondition(self):
         fixture = conformance_fixture()
         request = fixture.keyboard.model_copy(
@@ -1227,7 +1283,7 @@ class PyObjCMacNativeApiTests(unittest.TestCase):
 
     def test_ax_missing_window_number_returns_no_focus(self):
         ax = self._AX(
-            [self._AX.kAXErrorSuccess, self._AX.kAXErrorSuccess],
+            [self._AX.kAXErrorSuccess] * 3,
             [
                 (self._AX.kAXErrorSuccess, "focused-window"),
                 (self._AX.kAXErrorIllegalArgument, None),
@@ -1240,7 +1296,7 @@ class PyObjCMacNativeApiTests(unittest.TestCase):
         point = SimpleNamespace(x=10.0, y=20.0)
         size = SimpleNamespace(width=300.0, height=200.0)
         ax = self._AX(
-            [self._AX.kAXErrorSuccess, self._AX.kAXErrorSuccess],
+            [self._AX.kAXErrorSuccess] * 4,
             [
                 (self._AX.kAXErrorSuccess, "focused-window"),
                 (self._AX.kAXErrorIllegalArgument, None),
@@ -1271,7 +1327,7 @@ class PyObjCMacNativeApiTests(unittest.TestCase):
         point = SimpleNamespace(x=10.0, y=20.0)
         size = SimpleNamespace(width=300.0, height=200.0)
         ax = self._AX(
-            [self._AX.kAXErrorSuccess, self._AX.kAXErrorSuccess],
+            [self._AX.kAXErrorSuccess] * 4,
             [
                 (self._AX.kAXErrorSuccess, "focused-window"),
                 (self._AX.kAXErrorIllegalArgument, None),
@@ -1297,6 +1353,25 @@ class PyObjCMacNativeApiTests(unittest.TestCase):
         )
 
         self.assertIsNone(api.focused_window(deadline()))
+
+    def test_ax_geometry_reads_only_get_remaining_focus_time(self):
+        ax = self._AX([], [])
+        values = {
+            "AXPosition": (ax.kAXValueCGPointType, SimpleNamespace(x=10.0, y=20.0)),
+            "AXSize": (ax.kAXValueCGSizeType, SimpleNamespace(width=300.0, height=200.0)),
+        }
+        ax.AXUIElementSetMessagingTimeout = mock.Mock(return_value=ax.kAXErrorSuccess)
+        with patch.object(time, "monotonic_ns", return_value=0) as clock:
+            def read(element, attribute, default):
+                clock.return_value += 250_000_000
+                return ax.kAXErrorSuccess, values[attribute]
+
+            ax.AXUIElementCopyAttributeValue = read
+            bounds = self._api(ax=ax)._focused_window_bounds("window", 1_000_000_000)
+        self.assertEqual(bounds, MacRect(10, 20, 300, 200))
+        self.assertEqual(ax.AXUIElementSetMessagingTimeout.call_args_list, [
+            mock.call("window", 1.0), mock.call("window", 0.75),
+        ])
 
     def test_ax_call_consuming_deadline_is_typed_timeout(self):
         ax = self._AX(
