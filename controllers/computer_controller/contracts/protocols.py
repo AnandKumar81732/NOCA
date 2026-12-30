@@ -122,7 +122,13 @@ class RootRegistry(Protocol):
 
     def lookup(self, root_id: RootId, principal_hash: str) -> RootRecord | None: ...
 
-    def query(self, query: RootQuery, principal_hash: str) -> RootListData: ...
+    def query(
+        self,
+        query: RootQuery,
+        principal_hash: str,
+        *,
+        observed_root_ids: frozenset[str] | None = None,
+    ) -> RootListData: ...
 
     def note_observed(self, update: RootObservationUpdate) -> bool: ...
 

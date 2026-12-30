@@ -3,7 +3,7 @@ from __future__ import annotations
 import pickle
 import platform
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from unittest import mock
 
@@ -60,6 +60,7 @@ from computer_controller.platforms.windows.semantic import (
     WindowsUiaNativeError,
     WindowsUiaSemanticWorker,
     _window_provider_identity,
+    _window_visible,
     _windows_process_generation,
     windows_uia_semantic_handler_factory,
 )
@@ -106,12 +107,16 @@ class FakeWindowsUiaBackend:
     def close(self) -> None:
         self.closed = True
 
+    def process_generation(self, pid: int, deadline_ns: int) -> int | None:
+        return 5678
+
     def enumerate_roots(
         self,
         *,
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        coverage=None,
     ) -> tuple[NativeRootDescriptor, ...]:
         self.calls.append(("enumerate_roots", pid, include_transient))
         self._fail("enumerate_roots")
@@ -170,7 +175,9 @@ class FakeWindowsUiaBackend:
             )
         return tuple(roots)
 
-    def resolve_root(self, root: NativeRootLocator, deadline_ns: int) -> object:
+    def resolve_root(
+        self, root: NativeRootLocator, deadline_ns: int, *, require_visible: bool = False,
+    ) -> object:
         self.calls.append(("resolve_root", root.native_surface_identity))
         self._fail("resolve_root")
         if root.provider != WINDOWS_UIA_PROVIDER:
@@ -365,6 +372,7 @@ def request(command: AxCommand, payload, suffix: str, *, deadline: int = 10**20)
 def observe(
     worker: WindowsUiaSemanticWorker,
     *,
+    root: NativeRootLocator | None = None,
     suffix: str = "observe",
     retain: bool = True,
     max_nodes: int = 100,
@@ -377,7 +385,7 @@ def observe(
         request(
             AxCommand.OBSERVE_SEMANTIC,
             AxObserveSemanticPayload(
-                root=semantic_root(),
+                root=semantic_root() if root is None else root,
                 view=SemanticView.TREE,
                 roles=[],
                 states=[],
@@ -1183,6 +1191,111 @@ class WindowsUiaSemanticProviderTests(
         self.assertTrue(released.ok)
         self.assertTrue(released.data.released)
 
+    def test_retained_invoke_refuses_a_window_that_disappeared_before_dispatch(self):
+        worker, backend = worker_for(
+            FakeUiaElement("window", "ControlType.Window", hwnd=100, children=[button()])
+        )
+        owner, element = owner_and_element(observe(worker), index=1)
+        backend.failures["resolve_root"] = WindowsUiaNativeError(
+            code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+            category="uia_root_not_found",
+            message="window closed",
+        )
+
+        result = dispatch(
+            worker,
+            owner,
+            element,
+            InvokeAction(action="invoke", target=SemanticRefTarget(ref="@e2")),
+            "window_gone",
+        )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
+        self.assertFalse(result.native_call_started)
+        self.assertFalse(result.native_call_completed)
+        self.assertEqual(backend.performed, [])
+        self.assertFalse(any(call[0] == "enumerate_roots" for call in backend.calls))
+
+    def test_window_loss_takes_precedence_over_a_stale_control(self):
+        target = SemanticRefTarget(ref="@e2")
+        for check, action in (
+            ("focus_state", FocusAction(action="focus", target=target)),
+            ("is_protected", SetTextAction(action="set_text", target=target, text="new")),
+        ):
+            for window_gone in (True, False):
+                with self.subTest(check=check, window_gone=window_gone):
+                    edit = FakeUiaElement(
+                        "edit", "ControlType.Edit", focusable=True, patterns={UiaPattern.VALUE},
+                    )
+                    worker, backend = worker_for(
+                        FakeUiaElement("window", "ControlType.Window", hwnd=100, children=[edit])
+                    )
+                    owner, element = owner_and_element(observe(worker), index=1)
+                    backend.calls.clear()
+                    backend.failures[check] = WindowsUiaNativeError(
+                        code=AxWorkerErrorCode.ELEMENT_NOT_FOUND,
+                        category="uia_element_unavailable", message="control gone",
+                    )
+                    if window_gone:
+                        backend.failures["resolve_root"] = WindowsUiaNativeError(
+                            code=AxWorkerErrorCode.ELEMENT_NOT_FOUND,
+                            category="uia_element_unavailable", message="window gone",
+                        )
+
+                    result = dispatch(worker, owner, element, action, "stale_control")
+
+                    expected = (
+                        AxWorkerErrorCode.ROOT_NOT_FOUND if window_gone
+                        else AxWorkerErrorCode.ELEMENT_NOT_FOUND
+                    )
+                    self.assertEqual(result.error.code, expected)
+                    self.assertEqual((check, "edit") in backend.calls, not window_gone)
+                    self.assertFalse(result.native_call_started)
+                    self.assertFalse(result.native_call_completed)
+                    self.assertEqual(backend.performed, [])
+
+    def test_deadline_during_root_resolution_prevents_control_reads(self):
+        clock = mock.Mock(return_value=0)
+        worker, backend = worker_for(button(), monotonic_ns=clock)
+        owner, element = owner_and_element(observe(worker))
+
+        def resolve(root, deadline_ns, *, require_visible):
+            clock.return_value = deadline_ns
+            return backend.root
+
+        backend.resolve_root = resolve
+        backend.calls.clear()
+        result = dispatch(
+            worker, owner, element,
+            FocusAction(action="focus", target=SemanticRefTarget(ref="@e1")),
+            "late_window",
+        )
+        self.assertEqual(result.error.code, AxWorkerErrorCode.DEADLINE_EXCEEDED)
+        self.assertEqual(backend.calls, [])
+        self.assertFalse(result.native_call_started)
+        self.assertEqual(backend.performed, [])
+
+    def test_deadline_after_control_preflight_prevents_mutation(self):
+        clock = mock.Mock(return_value=0)
+        worker, backend = worker_for(button(), monotonic_ns=clock)
+        owner, element = owner_and_element(observe(worker))
+
+        def focus_state(element, deadline_ns):
+            clock.return_value = deadline_ns
+            return UiaFocusState(enabled=True, focusable=True, focused=False)
+
+        backend.focus_state = focus_state
+        result = dispatch(
+            worker, owner, element,
+            FocusAction(action="focus", target=SemanticRefTarget(ref="@e1")),
+            "late_focus",
+        )
+        self.assertEqual(result.error.code, AxWorkerErrorCode.DEADLINE_EXCEEDED)
+        self.assertFalse(result.native_call_started)
+        self.assertFalse(result.native_call_completed)
+        self.assertEqual(backend.performed, [])
+
     def test_native_fault_and_deadline_preserve_causal_facts(self):
         worker, backend = worker_for(button())
         response = observe(worker)
@@ -1430,12 +1543,207 @@ class ComtypesUiaBackendTests(unittest.TestCase):
         backend._monotonic_ns = lambda: 0
         backend._process_generation = process_generation
         backend._foreground_window = lambda: None
+        backend._window_visible = mock.Mock(return_value=True)
         backend._owner_thread_id = __import__("threading").get_ident()
         backend._comtypes = object()
         backend._uia_module = object()
         backend._import_error = False
         backend._closed = False
         return backend
+
+    def scan(self, candidates, generation=lambda pid: 77):
+        desktop = UiaElementInfo(control_type="ControlType.Pane")
+        backend = self.backend(process_generation=generation)
+        backend._automation = mock.Mock()
+        backend._automation.GetRootElement.return_value = desktop
+        backend._top_level_elements = lambda *_: candidates
+
+        def info(element, deadline_ns):
+            if isinstance(element, WindowsUiaNativeError):
+                raise element
+            return element
+
+        backend.info = info
+        worker = WindowsUiaSemanticWorker(
+            generation=1, backend=backend, monotonic_ns=lambda: 0,
+        )
+        self.addCleanup(worker.close)
+        response = worker.send(request(
+            AxCommand.ENUMERATE_ROOTS,
+            AxEnumerateRootsPayload(provider=WINDOWS_UIA_PROVIDER, include_transient=True),
+            "scan",
+        ))
+        self.assertTrue(response.ok, response.error)
+        return response.data.to_wire()
+
+    def test_partial_window_identity_only_protects_the_affected_process(self):
+        window = UiaElementInfo(
+            control_type="ControlType.Window", native_window_handle=100,
+            process_id=101, runtime_id=(42, 100),
+        )
+        other = replace(window, process_id=102, native_window_handle=200)
+        for partial in (replace(window, native_window_handle=None), replace(window, runtime_id=())):
+            with self.subTest(partial=partial):
+                result = self.scan([partial, other])
+                self.assertEqual([r.get("pid") for r in result["roots"]], [None, 102])
+                self.assertEqual(
+                    result.get("incomplete_processes"), [{"pid": 101, "process_generation": 77}],
+                )
+                self.assertNotIn("enumeration_incomplete", result)
+
+    def test_unavailable_or_changed_process_generation_during_scan(self):
+        window = UiaElementInfo(
+            control_type="ControlType.Window", native_window_handle=100,
+            process_id=101, runtime_id=(42, 100),
+        )
+        other = replace(window, process_id=102, native_window_handle=200)
+        for reads, generation in (
+            ((None,), None), ((77, None), None), ((77, 88), 88),
+            ((77, 77, 77, 88), 88), ((77, 77, 88, None), 88),
+            ((77, 77, 77, None), 77),
+        ):
+            with self.subTest(reads=reads):
+                windows = [window, other]
+                if len(reads) == 4:
+                    windows.append(replace(window, native_window_handle=101))
+                generations = iter(reads)
+                result = self.scan(windows, lambda pid: next(generations) if pid == 101 else 77)
+                # A failed recheck of a sibling cannot invalidate a verified
+                # window unless a newer process was observed for that PID.
+                pids = [None, 101, 102] if generation == 77 else [None, 102]
+                self.assertEqual([r.get("pid") for r in result["roots"]], pids)
+                expected = {"pid": 101}
+                if generation is not None:
+                    expected["process_generation"] = generation
+                self.assertEqual(result.get("incomplete_processes"), [expected])
+                self.assertNotIn("enumeration_incomplete", result)
+
+    def test_unknown_process_or_root_limit_marks_scan_incomplete(self):
+        window = UiaElementInfo(
+            control_type="ControlType.Window", native_window_handle=100,
+            process_id=101, runtime_id=(42, 100),
+        )
+        vanished = WindowsUiaNativeError(
+            code=AxWorkerErrorCode.ELEMENT_NOT_FOUND,
+            category="uia_element_unavailable", message="window disappeared",
+        )
+        for unknown in (vanished, replace(window, process_id=None)):
+            with self.subTest(unknown=unknown):
+                result = self.scan([unknown, window])
+                self.assertIs(result.get("enumeration_incomplete"), True)
+                self.assertEqual([r.get("pid") for r in result["roots"]], [None, 101])
+        with mock.patch("computer_controller.platforms.windows.semantic._MAX_NATIVE_CHILDREN", 2):
+            exact = self.scan([window])
+            truncated = self.scan([window, replace(window, native_window_handle=200)])
+        self.assertNotIn("enumeration_incomplete", exact)
+        self.assertNotIn("incomplete_processes", exact)
+        self.assertEqual(truncated["roots"], exact["roots"])
+        self.assertIs(truncated.get("enumeration_incomplete"), True)
+
+    def test_hidden_window_is_observable_but_refuses_retained_invoke(self):
+        window = FakeUiaElement("window", "ControlType.Window", hwnd=100, children=[button()])
+        worker, fake = worker_for(window)
+        backend = self.backend()
+        backend._automation = mock.Mock()
+        backend._automation.ElementFromHandle.return_value = window
+        backend.info = mock.Mock(return_value=replace(fake.info(window, 0), runtime_id=(42, 100)))
+        backend._window_visible = _window_visible
+        fake.resolve_root = backend.resolve_root
+        with mock.patch("ctypes.WinDLL", create=True) as load:
+            visible = load.return_value.IsWindowVisible
+            visible.return_value = 0
+            observed = observe(worker)
+            self.assertTrue(observed.ok, observed.error)
+            visible.assert_not_called()
+            owner, element = owner_and_element(observed, index=1)
+            result = dispatch(
+                worker, owner, element,
+                InvokeAction(action="invoke", target=SemanticRefTarget(ref="@e2")),
+                "hidden_window",
+            )
+            visible.assert_called_once_with(100)
+        self.assertEqual(result.error.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
+        self.assertFalse(result.native_call_started)
+        self.assertEqual(fake.performed, [])
+
+    def test_desktop_invoke_rechecks_only_the_original_top_level_window(self):
+        root = NativeRootLocator(
+            provider=WINDOWS_UIA_PROVIDER, provider_generation=1,
+            provider_identity="uia:desktop", native_surface_identity="desktop",
+        )
+        for state in (
+            "live", "closed", "replaced", "pid_reused", "unknown_generation", "no_hwnd",
+            "hidden", "visibility_unavailable", "visibility_deadline",
+        ):
+            with self.subTest(state=state):
+                pane = FakeUiaElement("pane", "ControlType.Pane", hwnd=101, children=[button()])
+                window = FakeUiaElement(
+                    "window", "ControlType.Window",
+                    hwnd=None if state == "no_hwnd" else 100, children=[pane],
+                    offscreen=state == "live",
+                )
+                other = FakeUiaElement("other", "ControlType.Window", hwnd=200)
+                desktop = FakeUiaElement(
+                    "desktop", "ControlType.Pane", children=[window, other],
+                )
+                # Exercise native identity checks while the stale button remains callable.
+                worker, fake = worker_for(desktop)
+                backend = self.backend()
+                backend._automation = mock.Mock()
+                backend._automation.GetRootElement.return_value = desktop
+                backend._automation.ElementFromHandle.return_value = window
+                backend.info = fake.info
+                fake.resolve_root = backend.resolve_root
+                fake.process_generation = backend.process_generation
+                if state == "unknown_generation":
+                    backend._process_generation = lambda _pid: None
+                observed = observe(worker, root=root)
+                self.assertTrue(observed.ok, observed.error)
+                backend._window_visible.assert_not_called()
+                owner, element = owner_and_element(observed, index=4)
+                fake.calls.clear()
+                expected = AxWorkerErrorCode.ROOT_NOT_FOUND
+                if state == "closed":
+                    backend._automation.ElementFromHandle.return_value = None
+                elif state == "replaced":
+                    backend.info = mock.Mock(
+                        return_value=replace(fake.info(window, 0), runtime_id=(99, 100))
+                    )
+                elif state == "pid_reused":
+                    backend._process_generation = lambda _pid: 6789
+                elif state == "hidden":
+                    backend._window_visible.return_value = False
+                elif state == "visibility_unavailable":
+                    backend._window_visible.return_value = None
+                    expected = AxWorkerErrorCode.PROVIDER_UNAVAILABLE
+                elif state == "visibility_deadline":
+                    def expire(hwnd):
+                        backend._monotonic_ns = lambda: 10**20
+                        return True
+                    backend._window_visible.side_effect = expire
+                    expected = AxWorkerErrorCode.DEADLINE_EXCEEDED
+                result = dispatch(
+                    worker, owner, element,
+                    InvokeAction(action="invoke", target=SemanticRefTarget(ref="@e5")),
+                    "desktop_window",
+                )
+                self.assertFalse(any(
+                    call[0] in {"enumerate_roots", "children"} for call in fake.calls
+                ))
+                if state in {"live", "hidden", "visibility_unavailable", "visibility_deadline"}:
+                    backend._window_visible.assert_called_once_with(100)
+                else:
+                    backend._window_visible.assert_not_called()
+                if state == "live":
+                    self.assertTrue(result.ok, result.error)
+                    backend._automation.ElementFromHandle.assert_called_once_with(100)
+                    self.assertEqual(len(fake.performed), 1)
+                else:
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.error.code, expected)
+                    self.assertFalse(result.native_call_started)
+                    self.assertFalse(result.native_call_completed)
+                    self.assertEqual(fake.performed, [])
 
     def test_com_initialization_failures_leave_backend_unavailable(self):
         class ComFault(Exception):

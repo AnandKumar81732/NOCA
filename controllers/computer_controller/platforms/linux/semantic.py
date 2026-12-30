@@ -32,7 +32,10 @@ from computer_controller.contracts.actions import (
 )
 from computer_controller.contracts.base import CONTRACT_VERSION, UNSET, UnsetType
 from computer_controller.contracts.outcomes import CleanupStatus
-from computer_controller.contracts.roots import NativeRootDescriptor, RootCapability
+from computer_controller.contracts.roots import (
+    NativeRootDescriptor,
+    RootCapability,
+)
 from computer_controller.contracts.scalars import (
     MAX_SAFE_JSON_INTEGER,
     MouseButton,
@@ -74,11 +77,13 @@ from computer_controller.contracts.workers import (
 from computer_controller.platforms.native_window_identity import (
     NativeWindowIdentityMap,
 )
+from computer_controller.platforms.root_coverage import RootCoverage
 
 
 LINUX_ATSPI_PROVIDER = "linux_atspi"
 LINUX_ATSPI_LOOKS_MAX = 8
 _MAX_NATIVE_CHILDREN = 10_000
+_WINDOW_ROLES = {"window", "frame", "dialog", "alert", "file_chooser"}
 _READINESS_TIMEOUT_NS = 1_000_000_000
 _PROVIDER_CAPABILITIES = (
     "enumerate_roots",
@@ -163,12 +168,17 @@ class LinuxAtspiBackend(Protocol):
 
     def resolve_root(self, root: NativeRootLocator, deadline_ns: int) -> object: ...
 
+    def action_root_locator(
+        self, element: object, *, window: bool, provider_generation: int, deadline_ns: int,
+    ) -> NativeRootLocator | None: ...
+
     def enumerate_roots(
         self,
         *,
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        coverage: RootCoverage | None = None,
     ) -> tuple[NativeRootDescriptor, ...]: ...
 
     def role_name(self, element: object, deadline_ns: int) -> str: ...
@@ -310,12 +320,37 @@ class PyGObjectAtspiBackend:
         self._require_process_identity(root)
         return resolved
 
+    def action_root_locator(
+        self, element: object, *, window: bool, provider_generation: int, deadline_ns: int,
+    ) -> NativeRootLocator | None:
+        pid = self._call("get_process_id", deadline_ns, element.get_process_id)
+        if type(pid) is not int or pid <= 0:
+            return None
+        generation = self._process_generation(pid)
+        if generation is None:
+            return None
+        # Reuse the exact native object, even when an accessible ID is reused.
+        surface = (
+            self._window_identity_map().identity((pid, generation), element)
+            if window else f"application:{pid}"
+        )
+        return NativeRootLocator(
+            provider=LINUX_ATSPI_PROVIDER,
+            provider_generation=provider_generation,
+            provider_identity=(
+                f"atspi:{pid}:{generation}:{surface}" if window
+                else f"atspi:application:{pid}:{generation}"
+            ),
+            native_surface_identity=surface, pid=pid, process_generation=generation,
+        )
+
     def enumerate_roots(
         self,
         *,
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        coverage: RootCoverage | None = None,
     ) -> tuple[NativeRootDescriptor, ...]:
         self._require_ready(deadline_ns)
         desktop = self._call(
@@ -338,25 +373,34 @@ class PyGObjectAtspiBackend:
                 )
             )
 
+        coverage = coverage or RootCoverage()
         applications = self.children(desktop, _MAX_NATIVE_CHILDREN, deadline_ns)
+        if applications.incomplete or len(applications.values) != applications.total_count:
+            coverage.enumeration_incomplete = True
         by_pid: dict[int, list[object]] = {}
         for application in applications.values:
             application_pid = self._call(
                 "get_process_id", deadline_ns, application.get_process_id
             )
-            if not isinstance(application_pid, int) or application_pid <= 0:
+            if type(application_pid) is not int or application_pid <= 0:
+                coverage.enumeration_incomplete = True
                 continue
             if pid is not None and application_pid != pid:
                 continue
             by_pid.setdefault(application_pid, []).append(application)
 
         for application_pid in sorted(by_pid):
+            if len(roots) >= _MAX_NATIVE_CHILDREN:
+                coverage.enumeration_incomplete = True
+                break
             matches = by_pid[application_pid]
             if len(matches) != 1:
+                coverage.mark_process(application_pid)
                 continue
             application = matches[0]
             process_generation = self._process_generation(application_pid)
             if process_generation is None:
+                coverage.mark_process(application_pid)
                 continue
             app_states = self.states(application, deadline_ns)
             app_identity = (
@@ -377,16 +421,20 @@ class PyGObjectAtspiBackend:
             }
             if app_name:
                 app_values["app_name"] = app_name[:1_024]
+            start = len(roots)
             roots.append(NativeRootDescriptor(**app_values))
-            if len(roots) >= _MAX_NATIVE_CHILDREN:
-                break
-
-            windows = self._window_children(application, deadline_ns)
-            for index, window in enumerate(windows):
-                states = self.states(window, deadline_ns)
+            child_limit = _MAX_NATIVE_CHILDREN if len(roots) < _MAX_NATIVE_CHILDREN else 0
+            children = self.children(application, child_limit, deadline_ns)
+            observed_generation = process_generation
+            for window in children.values:
+                if len(roots) >= _MAX_NATIVE_CHILDREN:
+                    coverage.enumeration_incomplete = True
+                    break
                 native_role = _normalize_native_name(
                     self.role_name(window, deadline_ns)
                 )
+                if native_role not in _WINDOW_ROLES:
+                    continue
                 kind = (
                     RootKind.DIALOG
                     if native_role in {"dialog", "alert", "file_chooser"}
@@ -395,6 +443,7 @@ class PyGObjectAtspiBackend:
                 transient = kind == RootKind.DIALOG
                 if transient and not include_transient:
                     continue
+                states = self.states(window, deadline_ns)
                 identity_hint = self.identity_hint(window, deadline_ns)
                 surface_identity = (
                     f"accessible-id:{identity_hint[:384]}"
@@ -436,13 +485,20 @@ class PyGObjectAtspiBackend:
                         )
                     except ValueError:
                         pass
-                if self._process_generation(application_pid) != process_generation:
+                observed_generation = self._process_generation(application_pid)
+                if observed_generation != process_generation:
                     break
                 roots.append(NativeRootDescriptor(**values))
-                if len(roots) >= _MAX_NATIVE_CHILDREN:
-                    break
-            if len(roots) >= _MAX_NATIVE_CHILDREN:
-                break
+
+            # An empty window list can retire every saved window for this PID.
+            # Verify it came from the same process before trusting that absence.
+            if len(roots) == start + 1 and observed_generation == process_generation:
+                observed_generation = self._process_generation(application_pid)
+            if observed_generation != process_generation:
+                del roots[start:]
+                coverage.mark_process(application_pid, observed_generation)
+            elif children.incomplete or len(children.values) != children.total_count:
+                coverage.mark_process(application_pid, process_generation)
         return tuple(roots)
 
     def _window_identity_map(self) -> NativeWindowIdentityMap:
@@ -521,7 +577,8 @@ class PyGObjectAtspiBackend:
 
     def children(self, element: object, limit: int, deadline_ns: int) -> AtspiChildren:
         count = int(self._call("get_child_count", deadline_ns, element.get_child_count))
-        count = max(count, 0)
+        if count < 0:
+            return AtspiChildren((), 0, incomplete=True)
         requested = min(max(limit, 0), count, _MAX_NATIVE_CHILDREN)
         values: list[object] = []
         for index in range(requested):
@@ -681,7 +738,7 @@ class PyGObjectAtspiBackend:
         windows = []
         for child in children.values:
             role = _normalize_native_name(self.role_name(child, deadline_ns))
-            if role in {"window", "frame", "dialog", "alert", "file_chooser"}:
+            if role in _WINDOW_ROLES:
                 windows.append(child)
         return windows
 
@@ -828,7 +885,15 @@ class PyGObjectAtspiBackend:
 
 
 @dataclass(frozen=True)
+class _ActionRoot:
+    native: object
+    locator: NativeRootLocator | None
+    window: bool
+
+
+@dataclass(frozen=True)
 class _LookElement:
+    owner: _ActionRoot | None
     native: object
     locator: NativeElementLocator
     actions: tuple[SemanticActionName, ...]
@@ -839,7 +904,8 @@ class _LookElement:
 @dataclass(frozen=True)
 class _LookRecord:
     look_id: str
-    provider_generation: int
+    root: NativeRootLocator
+    native_root: object
     elements: Mapping[str, _LookElement]
 
 
@@ -864,7 +930,7 @@ class _NativeLookTable:
         if (
             owner.owner_slot_id != slot_id
             or owner.owner_worker_generation != generation
-            or owner.provider_generation != record.provider_generation
+            or owner.provider_generation != record.root.provider_generation
         ):
             return None
         return record
@@ -898,6 +964,7 @@ class _NodeDraft:
     protected: bool
     provider_identity: str
     token: str
+    owner: _ActionRoot | None = None
 
 
 class LinuxAtspiSemanticWorker:
@@ -1037,16 +1104,20 @@ class LinuxAtspiSemanticWorker:
                 category="atspi_provider_mismatch",
                 message="the requested root provider is not Linux AT-SPI",
             )
+        coverage = RootCoverage()
         roots = self._backend.enumerate_roots(
             pid=None if isinstance(payload.pid, UnsetType) else payload.pid,
             include_transient=payload.include_transient,
             deadline_ns=request.absolute_deadline_monotonic_ns,
+            coverage=coverage,
         )
         return self._success(
             request,
             AxEnumerateRootsResult(
                 provider_generation=self.generation,
                 roots=list(roots),
+                incomplete_processes=coverage.incomplete_processes or UNSET,
+                enumeration_incomplete=coverage.enumeration_incomplete or UNSET,
             ),
         )
 
@@ -1073,6 +1144,10 @@ class LinuxAtspiSemanticWorker:
             draft, was_field_truncated = self._read_node(
                 native, parent, path, payload, deadline_ns
             )
+            if payload.retain_look and parent is not None:
+                draft.owner = self._action_root(
+                    draft, drafts[parent].owner, payload.root, deadline_ns
+                )
             index = len(drafts)
             drafts.append(draft)
             field_truncated = field_truncated or was_field_truncated
@@ -1137,6 +1212,7 @@ class LinuxAtspiSemanticWorker:
             )
             if look_id is not None:
                 look_elements[draft.token] = _LookElement(
+                    owner=draft.owner,
                     native=draft.native,
                     locator=locator,
                     actions=tuple(draft.actions),
@@ -1147,7 +1223,8 @@ class LinuxAtspiSemanticWorker:
             self._looks.insert(
                 _LookRecord(
                     look_id=look_id,
-                    provider_generation=payload.root.provider_generation,
+                    root=payload.root,
+                    native_root=root,
                     elements=MappingProxyType(dict(look_elements)),
                 )
             )
@@ -1159,6 +1236,33 @@ class LinuxAtspiSemanticWorker:
             frontier_indices=sorted(frontier)[:200],
             look_id=look_id or UNSET,
         )
+
+    def _action_root(
+        self, draft: _NodeDraft, parent: _ActionRoot | None,
+        root: NativeRootLocator, deadline_ns: int,
+    ) -> _ActionRoot | None:
+        desktop = isinstance(root.pid, UnsetType)
+        if not desktop and root.native_surface_identity != f"application:{root.pid}":
+            return None
+        if parent is not None and (parent.window or parent.locator is None):
+            return parent
+        window = draft.role in {"window", "dialog", "alert"}
+        if not window and not (desktop and parent is None and draft.role == "application"):
+            return parent
+        locator = self._optional(
+            lambda: self._backend.action_root_locator(
+                draft.native, window=window, provider_generation=root.provider_generation,
+                deadline_ns=deadline_ns,
+            ),
+            None,
+        )
+        application = parent.locator if parent is not None else root
+        if locator is not None and not isinstance(application.pid, UnsetType) and (
+            locator.pid != application.pid
+            or locator.process_generation != application.process_generation
+        ):
+            locator = None
+        return _ActionRoot(draft.native, locator, window)
 
     def _read_node(
         self,
@@ -1286,7 +1390,7 @@ class LinuxAtspiSemanticWorker:
     def _resolve(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
         assert isinstance(payload, AxResolveTargetPayload)
-        element = self._look_element(payload.owner, payload.element)
+        _, element = self._look_element(payload.owner, payload.element)
         if payload.required_action not in element.actions:
             raise LinuxAtspiNativeError(
                 code=AxWorkerErrorCode.OPERATION_UNSUPPORTED,
@@ -1306,7 +1410,7 @@ class LinuxAtspiSemanticWorker:
     def _dispatch(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
         assert isinstance(payload, AxDispatchSemanticPayload)
-        element = self._look_element(payload.owner, payload.element)
+        record, element = self._look_element(payload.owner, payload.element)
         operation = _dispatch_operation(payload, element.actions)
         if operation not in element.actions:
             raise LinuxAtspiNativeError(
@@ -1326,6 +1430,46 @@ class LinuxAtspiSemanticWorker:
         if operation == SemanticActionName.SET_VALUE:
             assert isinstance(payload.action, SetValueAction)
             _numeric_set_value(payload.action.value)
+
+        # A retained element may still accept an action after its window
+        # disappears. Check the original root before marking any mutation started.
+        owner = element.owner
+        locator = owner.locator if owner is not None else record.root
+        retained = owner.native if owner is not None else record.native_root
+        deadline_ns = request.absolute_deadline_monotonic_ns
+        if locator is None or isinstance(locator.pid, UnsetType):
+            raise LinuxAtspiNativeError(
+                code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                category="atspi_owner_unavailable",
+                message="the original accessibility owner could not be verified",
+            )
+        try:
+            live = self._backend.resolve_root(locator, deadline_ns)
+            if not NativeWindowIdentityMap.same_window(retained, live):
+                raise LinuxAtspiNativeError(
+                    code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                    category="atspi_root_replaced",
+                    message="the original accessibility root was replaced",
+                )
+            # Explicit window snapshots use the root itself as the owner.
+            if locator.native_surface_identity != f"application:{locator.pid}":
+                states = self._backend.states(live, deadline_ns)
+                if "defunct" in states or "showing" not in states:
+                    raise LinuxAtspiNativeError(
+                        code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                        category="atspi_owner_hidden",
+                        message="the original accessibility window is unavailable",
+                    )
+        except LinuxAtspiNativeError as exc:
+            if exc.code != AxWorkerErrorCode.ELEMENT_NOT_FOUND:
+                raise
+            raise LinuxAtspiNativeError(
+                code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                category="atspi_root_not_found",
+                message="the original accessibility root is unavailable",
+            ) from exc
+        if self._monotonic_ns() >= deadline_ns:
+            raise LinuxAtspiDeadlineExceeded()
 
         try:
             self._execute_native(
@@ -1468,7 +1612,7 @@ class LinuxAtspiSemanticWorker:
 
     def _look_element(
         self, owner: NativeLookOwner, locator: NativeElementLocator
-    ) -> _LookElement:
+    ) -> tuple[_LookRecord, _LookElement]:
         record = self._looks.get(
             owner, generation=self.generation, slot_id=self.slot_id
         )
@@ -1491,7 +1635,7 @@ class LinuxAtspiSemanticWorker:
                 category="element_not_found",
                 message="the exact Linux accessibility element is unavailable",
             )
-        return element
+        return record, element
 
     def _success(
         self,

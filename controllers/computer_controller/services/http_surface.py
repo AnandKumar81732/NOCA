@@ -43,11 +43,16 @@ from computer_controller.contracts.workers import (
     AxRequestEnvelope,
 )
 from computer_controller.core.resource_lifecycle import root_resource_key
+from computer_controller.core.scheduler import SchedulerRejected
 from computer_controller.core.semantic import (
     SemanticContinuationError,
     SemanticLiveReadUnsupported,
     SemanticReferenceError,
     SemanticStateUnavailable,
+)
+from computer_controller.core.semantic_worker import (
+    SemanticWorkerSupervisorError,
+    Slot0SemanticWorkerSupervisor,
 )
 from computer_controller.services.root_discovery import (
     RootGoneError,
@@ -73,6 +78,18 @@ _WINDOW_ROOT_KINDS = frozenset(
         RootKind.MENU,
     }
 )
+
+
+def _observed_root_ids(
+    refreshed: dict[str, tuple[RootRecord, ...]],
+) -> frozenset[str]:
+    # Missing records can remain cached during a partial scan. Never use
+    # cached focus or let unseen roots compete for a listing's result limit.
+    return frozenset(
+        root.descriptor.root_id
+        for records in refreshed.values()
+        for root in records
+    )
 
 
 class HttpSurfaceError(RuntimeError):
@@ -146,13 +163,17 @@ class Phase1HttpApplicationService:
         absolute_deadline_monotonic_ns: int,
         cancellation,
     ) -> RootListData:
-        self._refresh_roots(
+        refreshed = self._refresh_roots(
             query,
             principal_hash=principal_hash,
             absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
             cancellation=cancellation,
         )
-        return self._roots.list_roots(query, principal_hash=principal_hash)
+        return self._roots.list_roots(
+            query,
+            principal_hash=principal_hash,
+            observed_root_ids=_observed_root_ids(refreshed),
+        )
 
     def semantic_observe(
         self,
@@ -176,7 +197,9 @@ class Phase1HttpApplicationService:
                 self._semantic_provider,
             )
         try:
-            root = self._semantic_root(request, principal_hash)
+            root = self._semantic_root(
+                request, principal_hash, observed_root_ids=_observed_root_ids(refreshed)
+            )
             return self._semantic.observe(
                 request,
                 root=root,
@@ -263,11 +286,14 @@ class Phase1HttpApplicationService:
                     ErrorCode.VALIDATION_ERROR, "The requested display does not exist.",
                     {"fields": ["query.display_id"]}, retryable=False,
                 )
+        # Screenshots only accept visual roots. A stalled accessibility app
+        # must not consume the capture deadline before we acquire the lease.
         refreshed = self._refresh_roots(
             RootQuery(include_transient=True, limit=500),
             principal_hash=principal_hash,
             absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
             cancellation=cancellation,
+            include_semantic=False,
         )
         if self._visual_provider not in refreshed:
             raise HttpCapabilityUnavailable(
@@ -275,7 +301,9 @@ class Phase1HttpApplicationService:
                 self._visual_provider,
             )
         try:
-            root = self._visual_root(query, principal_hash)
+            root = self._visual_root(
+                query, principal_hash, refreshed[self._visual_provider]
+            )
         except RootNotFoundError:
             requested = (
                 query.root_id
@@ -296,24 +324,31 @@ class Phase1HttpApplicationService:
             ) from None
         resource_key = root_resource_key(root)
         request_id = self._identities.new_request_id()
-        lease = self._scheduler.acquire(
-            LeaseRequest(
-                contract_version=CONTRACT_VERSION,
-                request_id=request_id,
-                principal_hash=principal_hash,
-                claims=[
-                    ResourceClaim(
-                        resource_key=resource_key,
-                        mode=LeaseMode.READ,
-                        epoch_policy=EpochPolicy.IGNORE_FOR_READ,
-                        mutation=False,
-                    )
-                ],
-                absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
-                cancellation_id=cancellation.cancellation_id,
-            ),
-            cancellation,
+        lease_request = LeaseRequest(
+            contract_version=CONTRACT_VERSION,
+            request_id=request_id,
+            principal_hash=principal_hash,
+            claims=[
+                ResourceClaim(
+                    resource_key=resource_key,
+                    mode=LeaseMode.READ,
+                    epoch_policy=EpochPolicy.IGNORE_FOR_READ,
+                    mutation=False,
+                )
+            ],
+            absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+            cancellation_id=cancellation.cancellation_id,
         )
+        try:
+            lease = self._scheduler.acquire(lease_request, cancellation)
+        except SchedulerRejected as exc:
+            error = exc.error
+            raise HttpSurfaceRefusal(
+                error.code,
+                error.message,
+                error.details.model_dump(exclude_unset=True),
+                retryable=error.retryable,
+            ) from None
         primary_failed = False
         try:
             epoch = next(
@@ -410,10 +445,10 @@ class Phase1HttpApplicationService:
         principal_hash: str,
         absolute_deadline_monotonic_ns: int,
         cancellation,
-    ) -> frozenset[str]:
-        refreshed: set[str] = set()
+        include_semantic: bool = True,
+    ) -> dict[str, tuple[RootRecord, ...]]:
+        refreshed: dict[str, tuple[RootRecord, ...]] = {}
         pid = None if isinstance(query.pid, UnsetType) else query.pid
-        authoritative = pid is None and query.include_transient
         if self._visual_adapter is not None and self._visual_provider is not None:
             try:
                 result = self._visual_adapter.enumerate_roots(
@@ -438,67 +473,81 @@ class Phase1HttpApplicationService:
                     self._visual_provider, type(exc).__name__, getattr(exc, "reason", exc),
                 )
             else:
-                self._roots.reconcile_provider_result(
+                refreshed[self._visual_provider] = self._roots.reconcile_provider_result(
                     result,
                     principal_hash=principal_hash,
                     provider=self._visual_provider,
-                    authoritative=authoritative,
+                    authoritative=pid is None and query.include_transient,
                     discovered_at=self._clock.wall_timestamp(),
                     absolute_deadline_monotonic_ns=(
                         absolute_deadline_monotonic_ns
                     ),
                     cancellation=cancellation,
                 )
-                refreshed.add(self._visual_provider)
+        if not include_semantic:
+            return refreshed
         if self._semantic_worker is not None and self._semantic_provider is not None:
-            request_id = self._identities.new_request_id()
-            try:
-                response = self._semantic_worker.send(
-                    AxRequestEnvelope(
-                        contract_version=CONTRACT_VERSION,
-                        request_id=request_id,
-                        command=AxCommand.ENUMERATE_ROOTS,
-                        absolute_deadline_monotonic_ns=(
-                            absolute_deadline_monotonic_ns
-                        ),
-                        worker_generation=self._semantic_worker.generation,
-                        payload=AxEnumerateRootsPayload(
-                            provider=self._semantic_provider,
-                            include_transient=query.include_transient,
-                            **({"pid": pid} if pid is not None else {}),
-                        ),
-                    )
+            # Screenshots skip semantic discovery. Reconcile all roots in the
+            # existing unscoped scan and filter dialogs in the response.
+            # A PID-scoped scan cannot establish what disappeared elsewhere.
+            worker = self._semantic_worker
+            provider = self._semantic_provider
+            request = AxRequestEnvelope(
+                contract_version=CONTRACT_VERSION,
+                request_id=self._identities.new_request_id(),
+                command=AxCommand.ENUMERATE_ROOTS,
+                absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+                worker_generation=worker.generation,
+                payload=AxEnumerateRootsPayload(
+                    provider=provider,
+                    include_transient=pid is None or query.include_transient,
+                    **({"pid": pid} if pid is not None else {}),
+                ),
+            )
+
+            def publish(result: AxEnumerateRootsResult) -> None:
+                refreshed[provider] = self._roots.reconcile_provider_result(
+                    result,
+                    principal_hash=principal_hash,
+                    provider=provider,
+                    authoritative=pid is None,
+                    discovered_at=self._clock.wall_timestamp(),
+                    absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+                    cancellation=cancellation,
                 )
-            except RuntimeError:
-                response = None
+
+            if isinstance(worker, Slot0SemanticWorkerSupervisor):
+                # Reconcile while this request still owns the worker slot. A
+                # newer scan cannot publish first, even after the same PID reopens.
+                try:
+                    response = worker.send(request, on_roots=publish)
+                except SemanticWorkerSupervisorError:
+                    response = None
+            else:
+                # Direct clients have no supervisor slot to release.
+                try:
+                    response = worker.send(request)
+                except RuntimeError:
+                    response = None
+                if response is not None and response.ok and isinstance(
+                    response.data, AxEnumerateRootsResult
+                ):
+                    publish(response.data)
             if response is not None and not response.ok:
                 logging.getLogger(__name__).warning(
                     "Semantic root discovery failed: provider=%s code=%s category=%s",
-                    self._semantic_provider, response.error.code, response.error.category,
+                    provider, response.error.code, response.error.category,
                 )
-            if response is not None and response.ok and isinstance(
-                response.data, AxEnumerateRootsResult
-            ):
-                self._roots.reconcile_provider_result(
-                    response.data,
-                    principal_hash=principal_hash,
-                    provider=self._semantic_provider,
-                    authoritative=authoritative,
-                    discovered_at=self._clock.wall_timestamp(),
-                    absolute_deadline_monotonic_ns=(
-                        absolute_deadline_monotonic_ns
-                    ),
-                    cancellation=cancellation,
-                )
-                refreshed.add(self._semantic_provider)
         if not refreshed:
             raise HttpCapabilityUnavailable("root_discovery", "unavailable")
-        return frozenset(refreshed)
+        return refreshed
 
     def _semantic_root(
         self,
         request: SemanticObserveRequest,
         principal_hash: str,
+        *,
+        observed_root_ids: frozenset[str] | None = None,
     ) -> RootRecord:
         if isinstance(request.scope, RootScope):
             root = self._roots.require_live(
@@ -510,6 +559,7 @@ class Phase1HttpApplicationService:
             roots = self._roots.list_roots(
                 RootQuery(limit=500),
                 principal_hash=principal_hash,
+                observed_root_ids=observed_root_ids,
             ).roots
             records = [
                 self._roots.require_live(item.root_id, principal_hash=principal_hash)
@@ -616,6 +666,7 @@ class Phase1HttpApplicationService:
         self,
         query: VisualCaptureQuery,
         principal_hash: str,
+        visual_roots: tuple[RootRecord, ...],
     ) -> RootRecord:
         if not isinstance(query.root_id, UnsetType):
             candidates = [
@@ -626,7 +677,11 @@ class Phase1HttpApplicationService:
             ]
         else:
             roots = self._roots.list_roots(
-                RootQuery(limit=500), principal_hash=principal_hash
+                RootQuery(limit=500),
+                principal_hash=principal_hash,
+                observed_root_ids=frozenset(
+                    root.descriptor.root_id for root in visual_roots
+                ),
             ).roots
             records = [
                 self._roots.require_live(item.root_id, principal_hash=principal_hash)

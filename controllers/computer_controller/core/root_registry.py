@@ -98,6 +98,9 @@ class BoundedRootRegistry:
         self._retired_ttl_ns = retired_ttl_ms * 1_000_000
         self._durable_grace_ns = durable_grace_ms * 1_000_000
         self._lifecycle_sink = lifecycle_sink
+        # One counter per configured provider, shared across principals. It
+        # survives empty scans and cleanup of the last retired root.
+        self._provider_generations: dict[str, int] = {}
         self._entries: dict[str, _RootEntry] = {}
         self._application_ids: dict[tuple[object, ...], str] = {}
         self._lock = threading.RLock()
@@ -130,6 +133,13 @@ class BoundedRootRegistry:
             )
 
         with self._lock:
+            # Native calls finish outside the registry lock. A delayed result
+            # from a replaced worker must not republish its roots.
+            if discovery.provider_generation < self._provider_generations.get(
+                discovery.provider, 0
+            ):
+                cancellation.checkpoint(absolute_deadline_monotonic_ns)
+                return ()
             now_ns = self._clock.monotonic_ns()
             self._cleanup_locked(now_ns)
             cancellation.checkpoint(absolute_deadline_monotonic_ns)
@@ -165,6 +175,7 @@ class BoundedRootRegistry:
                     "root discovery would exceed ROOT_REGISTRY_ENTRIES_MAX"
                 )
 
+            self._provider_generations[discovery.provider] = discovery.provider_generation
             replacement_reasons = self._replacement_reasons_locked(
                 discovery,
                 decisions,
@@ -205,7 +216,9 @@ class BoundedRootRegistry:
                 results.append(record)
                 result_native.append((root_id, item))
 
-            if discovery.authoritative:
+            # A partial scan can prove a replacement even when it cannot
+            # establish that an unobserved window closed.
+            if discovery.authoritative or replacement_reasons:
                 self._retire_missing_locked(
                     discovery,
                     seen,
@@ -231,7 +244,13 @@ class BoundedRootRegistry:
                 return None
             return entry.record
 
-    def query(self, query: RootQuery, principal_hash: str) -> RootListData:
+    def query(
+        self,
+        query: RootQuery,
+        principal_hash: str,
+        *,
+        observed_root_ids: frozenset[str] | None = None,
+    ) -> RootListData:
         with self._lock:
             self._cleanup_locked(self._clock.monotonic_ns())
             ranked: list[tuple[tuple[object, ...], RootDescriptor]] = []
@@ -244,6 +263,8 @@ class BoundedRootRegistry:
                 ):
                     continue
                 descriptor = record.descriptor
+                if observed_root_ids is not None and descriptor.root_id not in observed_root_ids:
+                    continue
                 if not self._matches_query(descriptor, query):
                     continue
                 reason, rank = self._rank(
@@ -491,6 +512,11 @@ class BoundedRootRegistry:
         replacement_reasons: dict[str, RootInvalidationReason],
         now_ns: int,
     ) -> None:
+        incomplete = (
+            set()
+            if isinstance(discovery.incomplete_processes, UnsetType)
+            else {(p.pid, p.process_generation) for p in discovery.incomplete_processes}
+        )
         for root_id, entry in tuple(self._entries.items()):
             record = entry.record
             if (
@@ -498,6 +524,15 @@ class BoundedRootRegistry:
                 or record.principal_hash != discovery.principal_hash
                 or record.descriptor.provider != discovery.provider
                 or record.lifecycle == RootLifecycle.RETIRED
+            ):
+                continue
+            # An unreadable app is not evidence of closure. A confirmed
+            # replacement or worker generation change still invalidates its ID.
+            pid = record.descriptor.pid
+            if root_id not in replacement_reasons and (
+                not discovery.authoritative
+                or (pid, record.process_generation) in incomplete
+                or (pid, UNSET) in incomplete
             ):
                 continue
             if record.lifecycle == RootLifecycle.RETIRING:
@@ -639,6 +674,16 @@ class BoundedRootRegistry:
         by_provider_identity: dict[str, list[NativeRootDescriptor]] = defaultdict(
             list
         )
+        # On PID reuse every old window belongs to the previous process.
+        # Provider identities and native tokens may both have changed.
+        generations: dict[int, set[int]] = defaultdict(set)
+        for native, _ in decisions:
+            if isinstance(native.pid, int) and isinstance(native.process_generation, int):
+                generations[native.pid].add(native.process_generation)
+        if not isinstance(discovery.incomplete_processes, UnsetType):
+            for process in discovery.incomplete_processes:
+                if isinstance(process.process_generation, int):
+                    generations[process.pid].add(process.process_generation)
         for native in new_items:
             by_surface[self._surface_key(native)].append(native)
             by_provider_identity[native.provider_identity].append(native)
@@ -655,6 +700,11 @@ class BoundedRootRegistry:
                     RootInvalidationReason.PROVIDER_GENERATION_CHANGED
                 )
                 continue
+            pid = record.descriptor.pid
+            observed = generations.get(pid) if isinstance(pid, int) else None
+            if observed and len(observed) == 1 and record.process_generation not in observed:
+                result[root_id] = RootInvalidationReason.PROCESS_GENERATION_CHANGED
+                continue
             if entry.identity_key in ambiguous_keys:
                 result[root_id] = RootInvalidationReason.AMBIGUOUS_IDENTITY
                 continue
@@ -664,11 +714,16 @@ class BoundedRootRegistry:
                     result[root_id] = RootInvalidationReason.AMBIGUOUS_IDENTITY
                     continue
                 native = surface_candidates[0]
-                if record.provider_generation != discovery.provider_generation:
-                    result[root_id] = (
-                        RootInvalidationReason.PROVIDER_GENERATION_CHANGED
-                    )
-                elif (
+                # A partial visual scan can retain the window handle but
+                # lose the process lookup. That alone cannot prove reuse.
+                if (
+                    not discovery.authoritative
+                    and isinstance(pid, int)
+                    and isinstance(native.pid, UnsetType)
+                    and native.kind == record.descriptor.kind
+                ):
+                    continue
+                if (
                     self._optional_int(record.descriptor.pid)
                     == self._optional_int(native.pid)
                     and self._optional_int(record.process_generation)

@@ -93,12 +93,42 @@ Resource epochs track mutations known to this service. Human input and unrelated
 processes can change the UI without updating those epochs, so action preflight
 also checks live native conditions.
 
+Root and window listings show only roots observed during the current request.
+Listings without a PID filter check for closed accessibility windows, including
+dialogs, even when the response hides dialogs. A PID filter limits the search
+to one process. On macOS, each application's Accessibility reads share a 250 ms
+budget within the request deadline. A slow application can be absent from the
+results while other applications remain available.
+
+If a scan cannot read one process, the controller preserves its saved IDs.
+On Linux and Windows, a scan that ends early or cannot identify a process
+also preserves IDs for windows it could not account for. A confirmed change
+of worker, process or window still invalidates the old IDs. Unobserved roots
+stay out of the current listing and cannot supply focus for a snapshot.
+
+Before acting on a saved control, the worker checks its original window even
+when the snapshot covered the whole desktop or application. If that window
+is gone or hidden before the first action, the controller returns HTTP 410
+with `root_gone`. Select the intended window again and take a new snapshot.
+If the window disappears partway through a batch, inspect the individual
+results before retrying. Earlier actions may have taken effect, and the
+controller skips the remaining actions.
+
 ### Visual capture and artifacts
 
 `GET /screenshot/` accepts either `root_id` or `display_id`, never both. PNG is
 the default; JPEG is also supported. Its default deadline is 10,000 ms, bounded
 to 100–30,000 ms. `/screenshot/screen` reports virtual-screen and per-display
 geometry in desktop pixels. Multi-display bounds may have negative origins.
+
+Screenshots refresh only visual roots, so an unrelated app that stops answering
+accessibility requests no longer blocks capture. If the scheduler cannot grant
+access before the deadline, the controller returns HTTP 504 with
+`deadline_exceeded` and `retryable=true`.
+
+On macOS, a screenshot can succeed even when the controller cannot confirm
+keyboard focus. In that case, take a new screenshot after focus stabilizes
+before sending keyboard input based on a desktop capture.
 
 The returned `data.state` includes image disposition, geometry, backend, cursor
 metadata, and its state header. Small images use base64 inline payloads; larger

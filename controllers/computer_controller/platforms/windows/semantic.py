@@ -74,6 +74,7 @@ from computer_controller.contracts.workers import (
     NativeRootLocator,
 )
 from computer_controller.core.runtime import configure_windows_dpi_awareness
+from computer_controller.platforms.root_coverage import RootCoverage
 
 
 WINDOWS_UIA_PROVIDER = "windows_uia"
@@ -206,9 +207,14 @@ class WindowsUiaBackend(Protocol):
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        coverage: RootCoverage | None = None,
     ) -> tuple[NativeRootDescriptor, ...]: ...
 
-    def resolve_root(self, root: NativeRootLocator, deadline_ns: int) -> object: ...
+    def resolve_root(
+        self, root: NativeRootLocator, deadline_ns: int, *, require_visible: bool = False,
+    ) -> object: ...
+
+    def process_generation(self, pid: int, deadline_ns: int) -> int | None: ...
 
     def info(self, element: object, deadline_ns: int) -> UiaElementInfo: ...
 
@@ -309,6 +315,16 @@ def _windows_foreground_window() -> int | None:
         return None
 
 
+def _window_visible(hwnd: int) -> bool | None:
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsWindowVisible.restype = ctypes.c_int
+        return bool(user32.IsWindowVisible(hwnd))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
 class ComtypesUiaBackend:
     """Lazy, single-MTA comtypes binding for worker-side Windows UIA calls."""
 
@@ -318,10 +334,12 @@ class ComtypesUiaBackend:
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
         process_generation: Callable[[int], int | None] = _windows_process_generation,
         foreground_window: Callable[[], int | None] = _windows_foreground_window,
+        window_visible: Callable[[int], bool | None] = _window_visible,
     ) -> None:
         self._monotonic_ns = monotonic_ns
         self._process_generation = process_generation
         self._foreground_window = foreground_window
+        self._window_visible = window_visible
         self._owner_thread_id = threading.get_ident()
         self._comtypes: Any | None = None
         self._uia_module: Any | None = None
@@ -376,7 +394,9 @@ class ComtypesUiaBackend:
         self._automation = None
         self._closed = True
 
-    def resolve_root(self, root: NativeRootLocator, deadline_ns: int) -> object:
+    def resolve_root(
+        self, root: NativeRootLocator, deadline_ns: int, *, require_visible: bool = False,
+    ) -> object:
         self._require_available(deadline_ns)
         if root.provider != WINDOWS_UIA_PROVIDER:
             raise self._root_not_found("uia_provider_mismatch")
@@ -395,26 +415,40 @@ class ComtypesUiaBackend:
         surface = root.native_surface_identity
         if surface.startswith("window:"):
             raw_hwnd = surface.partition(":")[2]
-            if not raw_hwnd.isdigit() or int(raw_hwnd) < 1:
+            hwnd = int(raw_hwnd) if raw_hwnd.isdigit() else 0
+            if hwnd < 1:
                 raise self._root_not_found()
             element = self._call(
                 "element_from_handle",
                 deadline_ns,
-                lambda: self._automation.ElementFromHandle(int(raw_hwnd)),
+                lambda: self._automation.ElementFromHandle(hwnd),
             )
             if not element:
                 raise self._root_not_found()
             info = self.info(element, deadline_ns)
             if (
                 info.process_id != root.pid
-                or info.native_window_handle != int(raw_hwnd)
-                or root.provider_identity
-                != _window_provider_identity(int(raw_hwnd), info.runtime_id)
+                or info.native_window_handle != hwnd
+                or root.provider_identity != _window_provider_identity(hwnd, info.runtime_id)
             ):
                 raise self._root_not_found()
         else:
             raise self._root_not_found()
         self._require_process_identity(root, deadline_ns)
+        if require_visible:
+            # A hidden HWND can still resolve and accept UIA actions. Offscreen
+            # controls in a visible window remain valid accessibility targets.
+            visible = self._call(
+                "is_window_visible", deadline_ns, lambda: self._window_visible(hwnd)
+            )
+            if visible is None:
+                raise WindowsUiaNativeError(
+                    code=AxWorkerErrorCode.PROVIDER_UNAVAILABLE,
+                    category="uia_window_visibility_unavailable",
+                    message="Windows could not determine whether the window is visible",
+                )
+            if not visible:
+                raise self._root_not_found("uia_window_hidden")
         return element
 
     def enumerate_roots(
@@ -423,6 +457,7 @@ class ComtypesUiaBackend:
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        coverage: RootCoverage | None = None,
     ) -> tuple[NativeRootDescriptor, ...]:
         self._require_available(deadline_ns)
         desktop = self._call("get_root", deadline_ns, self._automation.GetRootElement)
@@ -451,22 +486,38 @@ class ComtypesUiaBackend:
                 values["bounds"] = bounds
             roots.append(NativeRootDescriptor(**values))
 
+        coverage = coverage or RootCoverage()
+        generations: dict[int, int] = {}
+        incomplete: set[int] = set()
         for element in self._top_level_elements(desktop, deadline_ns):
+            # The descriptor bound also includes the desktop.
+            if len(roots) >= _MAX_NATIVE_CHILDREN:
+                coverage.enumeration_incomplete = True
+                break
             try:
                 info = self.info(element, deadline_ns)
             except WindowsUiaNativeError as exc:
                 if exc.code == AxWorkerErrorCode.ELEMENT_NOT_FOUND:
+                    coverage.enumeration_incomplete = True
                     continue
                 raise
             hwnd = info.native_window_handle
             process_id = info.process_id
-            if hwnd is None or process_id is None or not info.runtime_id:
+            if process_id is None:
+                coverage.enumeration_incomplete = True
                 continue
             if pid is not None and process_id != pid:
                 continue
-            process_generation = self._process_generation(process_id)
-            self._check_deadline(deadline_ns)
+            process_generation = self.process_generation(process_id, deadline_ns)
             if process_generation is None:
+                incomplete.add(process_id)
+                continue
+            if process_id in generations and generations[process_id] != process_generation:
+                incomplete.add(process_id)
+                generations[process_id] = process_generation
+            if hwnd is None or not info.runtime_id:
+                incomplete.add(process_id)
+                generations[process_id] = process_generation
                 continue
             kind, transient = _root_kind(info.class_name)
             if transient and not include_transient:
@@ -488,10 +539,22 @@ class ComtypesUiaBackend:
             bounds = _rect(info.bounds)
             if not isinstance(bounds, UnsetType):
                 values["bounds"] = bounds
-            if self._process_generation(process_id) != process_generation:
+            observed = self.process_generation(process_id, deadline_ns)
+            if observed is not None:
+                generations[process_id] = observed
+            if observed != process_generation:
+                incomplete.add(process_id)
                 continue
-            self._check_deadline(deadline_ns)
             roots.append(NativeRootDescriptor(**values))
+        if incomplete:
+            # Windows for the same PID need not be adjacent. Discard earlier
+            # observations of a replaced process and protect only its successor.
+            roots = [
+                root for root in roots
+                if root.pid not in incomplete or root.process_generation == generations[root.pid]
+            ]
+            for process_id in sorted(incomplete):
+                coverage.mark_process(process_id, generations.get(process_id))
         roots.sort(
             key=lambda item: (
                 item.kind != RootKind.DESKTOP,
@@ -971,20 +1034,19 @@ class ComtypesUiaBackend:
             message="Windows UI Automation returned a native error",
         )
 
+    def process_generation(self, pid: int, deadline_ns: int) -> int | None:
+        self._check_deadline(deadline_ns)
+        generation = self._process_generation(pid)
+        self._check_deadline(deadline_ns)
+        return generation
+
     def _require_process_identity(
         self, root: NativeRootLocator, deadline_ns: int
     ) -> None:
-        self._check_deadline(deadline_ns)
-        current = (
-            None
-            if isinstance(root.pid, UnsetType)
-            else self._process_generation(root.pid)
-        )
-        self._check_deadline(deadline_ns)
         if (
             isinstance(root.pid, UnsetType)
             or isinstance(root.process_generation, UnsetType)
-            or current != root.process_generation
+            or self.process_generation(root.pid, deadline_ns) != root.process_generation
         ):
             raise self._root_not_found("uia_process_generation_changed")
 
@@ -1037,6 +1099,7 @@ class ComtypesUiaBackend:
 @dataclass(frozen=True)
 class _LookElement:
     native: object
+    action_root: NativeRootLocator | None
     locator: NativeElementLocator
     actions: tuple[SemanticActionName, ...]
     patterns: frozenset[UiaPattern]
@@ -1046,7 +1109,7 @@ class _LookElement:
 @dataclass(frozen=True)
 class _LookRecord:
     look_id: str
-    provider_generation: int
+    root: NativeRootLocator
     elements: Mapping[str, _LookElement]
 
 
@@ -1074,7 +1137,7 @@ class _NativeLookTable:
             record is None
             or owner.owner_slot_id != slot_id
             or owner.owner_worker_generation != generation
-            or owner.provider_generation != record.provider_generation
+            or owner.provider_generation != record.root.provider_generation
         ):
             return None
         return record
@@ -1098,6 +1161,7 @@ class _NativeLookTable:
 @dataclass
 class _NodeDraft:
     native: object
+    action_root: NativeRootLocator | None
     parent_index: int | None
     role: str
     name: SemanticFieldBoundedText4096
@@ -1261,16 +1325,20 @@ class WindowsUiaSemanticWorker:
                 message="the requested root provider is not Windows UI Automation",
             )
         pid = None if isinstance(payload.pid, UnsetType) else payload.pid
+        coverage = RootCoverage()
         roots = self._backend.enumerate_roots(
             pid=pid,
             include_transient=payload.include_transient,
             deadline_ns=request.absolute_deadline_monotonic_ns,
+            coverage=coverage,
         )
         return self._success(
             request,
             AxEnumerateRootsResult(
                 provider_generation=self.generation,
                 roots=list(roots),
+                incomplete_processes=coverage.incomplete_processes or UNSET,
+                enumeration_incomplete=coverage.enumeration_incomplete or UNSET,
             ),
         )
 
@@ -1301,7 +1369,8 @@ class WindowsUiaSemanticWorker:
             native, parent, depth, path = pending.popleft()
             try:
                 draft, was_field_truncated = self._read_node(
-                    native, parent, path, payload, deadline_ns
+                    native, parent, path, payload, deadline_ns,
+                    action_root=payload.root if parent is None else drafts[parent].action_root,
                 )
             except WindowsUiaNativeError as exc:
                 if exc.code != AxWorkerErrorCode.DEADLINE_EXCEEDED or not drafts:
@@ -1380,6 +1449,7 @@ class WindowsUiaSemanticWorker:
                 )
                 elements[draft.token] = _LookElement(
                     native=draft.native,
+                    action_root=draft.action_root,
                     locator=locator,
                     actions=tuple(draft.actions),
                     patterns=draft.patterns,
@@ -1389,7 +1459,7 @@ class WindowsUiaSemanticWorker:
             self._looks.insert(
                 _LookRecord(
                     look_id=look_id,
-                    provider_generation=payload.root.provider_generation,
+                    root=payload.root,
                     elements=MappingProxyType(dict(elements)),
                 )
             )
@@ -1402,6 +1472,25 @@ class WindowsUiaSemanticWorker:
             look_id=look_id or UNSET,
         )
 
+    def _desktop_window_root(
+        self, info: UiaElementInfo, deadline_ns: int
+    ) -> NativeRootLocator | None:
+        hwnd = info.native_window_handle
+        pid = info.process_id
+        if hwnd is None or pid is None or not info.runtime_id:
+            return None
+        generation = self._backend.process_generation(pid, deadline_ns)
+        if generation is None:
+            return None
+        return NativeRootLocator(
+            provider=WINDOWS_UIA_PROVIDER,
+            provider_generation=self.generation,
+            provider_identity=_window_provider_identity(hwnd, info.runtime_id),
+            native_surface_identity=f"window:{hwnd}",
+            pid=pid,
+            process_generation=generation,
+        )
+
     def _read_node(
         self,
         native: object,
@@ -1409,8 +1498,14 @@ class WindowsUiaSemanticWorker:
         path: tuple[int, ...],
         payload: AxObserveSemanticPayload,
         deadline_ns: int,
+        *,
+        action_root: NativeRootLocator | None,
     ) -> tuple[_NodeDraft, bool]:
         info = self._backend.info(native, deadline_ns)
+        # Each immediate desktop child owns its subtree. Nested controls may
+        # have their own HWND, which does not identify the top-level window.
+        if payload.retain_look and parent == 0 and isinstance(payload.root.pid, UnsetType):
+            action_root = self._desktop_window_root(info, deadline_ns)
         patterns = self._optional(
             lambda: self._backend.patterns(native, deadline_ns), frozenset()
         )
@@ -1459,6 +1554,7 @@ class WindowsUiaSemanticWorker:
         return (
             _NodeDraft(
                 native=native,
+                action_root=action_root,
                 parent_index=parent,
                 role=_semantic_role(info.control_type),
                 name=name,
@@ -1605,7 +1701,7 @@ class WindowsUiaSemanticWorker:
     def _resolve(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
         assert isinstance(payload, AxResolveTargetPayload)
-        element = self._look_element(payload.owner, payload.element)
+        _, element = self._look_element(payload.owner, payload.element)
         if payload.required_action not in element.actions:
             raise WindowsUiaNativeError(
                 code=AxWorkerErrorCode.OPERATION_UNSUPPORTED,
@@ -1625,7 +1721,7 @@ class WindowsUiaSemanticWorker:
     def _dispatch(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
         assert isinstance(payload, AxDispatchSemanticPayload)
-        element = self._look_element(payload.owner, payload.element)
+        _, element = self._look_element(payload.owner, payload.element)
         operation = _dispatch_operation(payload, element.actions)
         if element.protected and operation in _PROTECTED_VALUE_MUTATIONS:
             raise WindowsUiaNativeError(
@@ -1641,6 +1737,31 @@ class WindowsUiaSemanticWorker:
             )
         pattern = _pattern_for_operation(operation, element.patterns)
         argument = _operation_argument(payload, operation)
+        # A stale control can fail even a property read. Verify its window
+        # first so a closed window is reported as root loss.
+        if element.action_root is None:
+            raise WindowsUiaNativeError(
+                code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                category="uia_window_identity_unavailable",
+                message="the original UI Automation window could not be verified",
+            )
+        if not isinstance(element.action_root.pid, UnsetType):
+            try:
+                self._backend.resolve_root(
+                    element.action_root, request.absolute_deadline_monotonic_ns,
+                    require_visible=True,
+                )
+            except WindowsUiaNativeError as exc:
+                if exc.code != AxWorkerErrorCode.ELEMENT_NOT_FOUND:
+                    raise
+                raise WindowsUiaNativeError(
+                    code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                    category="uia_root_not_found",
+                    message="the original accessibility root is unavailable",
+                ) from exc
+            if self._monotonic_ns() >= request.absolute_deadline_monotonic_ns:
+                raise WindowsUiaDeadlineExceeded()
+
         if operation == SemanticActionName.FOCUS:
             focus = self._backend.focus_state(
                 element.native, request.absolute_deadline_monotonic_ns
@@ -1659,6 +1780,8 @@ class WindowsUiaSemanticWorker:
                 category="protected_value",
                 message="protected Windows UI Automation values cannot be changed",
             )
+        if self._monotonic_ns() >= request.absolute_deadline_monotonic_ns:
+            raise WindowsUiaDeadlineExceeded()
         try:
             self._backend.perform(
                 element.native,
@@ -1777,7 +1900,7 @@ class WindowsUiaSemanticWorker:
 
     def _look_element(
         self, owner: NativeLookOwner, locator: NativeElementLocator
-    ) -> _LookElement:
+    ) -> tuple[_LookRecord, _LookElement]:
         record = self._looks.get(
             owner, generation=self.generation, slot_id=self.slot_id
         )
@@ -1800,7 +1923,7 @@ class WindowsUiaSemanticWorker:
                 category="element_not_found",
                 message="the exact Windows UI Automation element is unavailable",
             )
-        return element
+        return record, element
 
     def _optional(self, callback: Callable[[], Any], fallback: Any) -> Any:
         try:

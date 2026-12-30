@@ -147,10 +147,12 @@ class SemanticDispatchFailure(SemanticServiceError):
         *,
         facts: ExecutionFacts,
         transitions: tuple[ResourceEpochTransition, ...] = (),
+        refusal: AxWorkerError | None = None,
     ) -> None:
         super().__init__(message)
         self.facts = facts
         self.transitions = transitions
+        self.refusal = refusal
 
 
 @dataclass(frozen=True)
@@ -592,11 +594,25 @@ class SemanticObservationService:
             or lease.resource_epoch < lease.base_resource_epoch
         ):
             raise SemanticStateUnavailable("dispatch_lease_state_mismatch")
-        owner, locator = self._resolve_binding(
-            binding,
-            required_action=required,
-            absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
-        )
+        try:
+            owner, locator = self._resolve_binding(
+                binding,
+                required_action=required,
+                absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+            )
+        except SemanticWorkerFailure as exc:
+            # The worker refused the read. No dispatch request has been sent.
+            raise SemanticDispatchFailure(
+                "semantic worker refused target resolution",
+                facts=_semantic_failure_facts(
+                    provider=provider,
+                    path=f"semantic_{required.value}",
+                    native_call_started=False,
+                    native_call_returned=False,
+                    native_error_category=exc.error.code.value,
+                ),
+                refusal=exc.error,
+            ) from exc
         cancellation.checkpoint(absolute_deadline_monotonic_ns)
         try:
             response = self._send(
@@ -680,6 +696,7 @@ class SemanticObservationService:
                     native_error_category=category,
                 ),
                 transitions=transitions,
+                refusal=response.error if not native_started else None,
             )
         if not isinstance(response.data, AxDispatchResult):
             raise SemanticDispatchFailure(

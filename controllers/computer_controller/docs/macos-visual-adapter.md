@@ -70,12 +70,18 @@ whose bounds equal the complete virtual desktop; this is the Dock's
 noninteractive transparent backdrop. Smaller Dock surfaces and every other
 positive-layer surface remain eligible occluders.
 
-Accessibility has one narrow use: prove keyboard focus. The adapter resolves
-the frontmost PID, reads `AXFocusedWindow`, reads its exact `AXWindowNumber`,
-and compares that number with the already-qualified CoreGraphics window. It
-does not read AX title, bounds, role, or descendants and has no fuzzy fallback.
-Applications which do not expose `AXWindowNumber` cannot receive visual
-keyboard dispatch.
+Screenshot discovery uses the visual provider alone. The adapter uses
+Accessibility to check keyboard focus before and after capture. Each check
+gets at most one second or a quarter of the remaining request time, whichever
+is shorter. If the first check cannot establish focus, the adapter skips the
+second. A missing, late or changed identity leaves the image usable without
+authorizing desktop keyboard input. The original request deadline still applies.
+
+The adapter resolves the frontmost PID and reads `AXFocusedWindow` and
+`AXWindowNumber`. If the number is unavailable, the focused window's bounds
+must match exactly one visible, shareable, layer-zero CoreGraphics window
+for that PID. A desktop capture needs matching window identities on both
+checks and a fresh match at input time.
 
 Focus re-resolution uses CoreGraphics plus AX and never calls ScreenCaptureKit.
 It therefore remains available after Screen Recording permission loss when

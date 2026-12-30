@@ -91,6 +91,7 @@ from computer_controller.contracts.stores import (
     StateRetentionHold,
     StateRetentionRelease,
 )
+from computer_controller.contracts.workers import AxWorkerErrorCode
 from computer_controller.core.identities import OpaqueIdAuthority
 from computer_controller.core.resource_lifecycle import root_resource_key
 from computer_controller.core.resource_keys import resource_class
@@ -477,6 +478,21 @@ class ActionCoordinator:
                     current_epochs=current_epochs,
                     cancellation=cancellation,
                 )
+                # A failed root check before the first mutation rejects the request.
+                # Later refusals must preserve any earlier actions in the batch.
+                if (
+                    not results
+                    and action_plan.lane == Lane.SEMANTIC
+                    and execution.error is not None
+                    and execution.error.code in {
+                        ErrorCode.ROOT_GONE,
+                        ErrorCode.DEADLINE_EXCEEDED,
+                        ErrorCode.WORKER_UNAVAILABLE,
+                    }
+                    and execution.facts.native_call_started is False
+                ):
+                    pre_dispatch_error = execution.error
+                    break
                 for transition in execution.transitions:
                     current_epochs[transition.resource_key] = transition.after
                 action_result = ActionResult(
@@ -523,6 +539,8 @@ class ActionCoordinator:
                 pre_dispatch_error is None
                 and results
                 and possible_mutation
+                # Never capture a replacement window as the old root's successor.
+                and getattr(results[-1].error, "code", None) != ErrorCode.ROOT_GONE
                 and lease is not None
             ):
                 root_epoch = current_epochs[plan.base_state.header.resource_key]
@@ -953,6 +971,30 @@ class ActionCoordinator:
                 transitions=tuple(transitions),
             )
         except SemanticDispatchFailure as exc:
+            error = _internal_error(plan, type(exc).__name__)
+            if exc.refusal is not None:
+                if exc.refusal.code == AxWorkerErrorCode.ROOT_NOT_FOUND:
+                    error = build_error(
+                        code=ErrorCode.ROOT_GONE,
+                        message="The original accessibility root is no longer available.",
+                        details={
+                            "root_id": plan.base_state.header.root_id,
+                            "root_generation": plan.base_state.header.root_generation,
+                        },
+                        retryable=False,
+                    )
+                elif exc.refusal.code == AxWorkerErrorCode.DEADLINE_EXCEEDED:
+                    error = _deadline_error(plan, self._clock)
+                elif exc.refusal.code == AxWorkerErrorCode.PROVIDER_UNAVAILABLE:
+                    error = build_error(
+                        code=ErrorCode.WORKER_UNAVAILABLE,
+                        message="The accessibility provider is unavailable.",
+                        details={
+                            "provider": action_plan.provider,
+                            "ready_count": 0,
+                            "configured_count": 1,
+                        },
+                    )
             return _ActionExecution(
                 facts=exc.facts,
                 cleanup=_not_needed_cleanup(),
@@ -960,7 +1002,7 @@ class ActionCoordinator:
                     exc.transitions
                     or _stationary_transitions(action_plan, current_epochs)
                 ),
-                error=_internal_error(plan, type(exc).__name__),
+                error=error,
             )
         except (SemanticStateUnavailable, SemanticReferenceError) as exc:
             return _failed_before_dispatch(

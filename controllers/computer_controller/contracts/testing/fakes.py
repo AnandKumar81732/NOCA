@@ -256,8 +256,8 @@ class RecordingRootRegistry(RecordingFake):
     def lookup(self, root_id, principal_hash):
         return self._invoke("lookup", root_id, principal_hash)
 
-    def query(self, query, principal_hash):
-        return self._invoke("query", query, principal_hash)
+    def query(self, query, principal_hash, *, observed_root_ids=None):
+        return self._invoke("query", query, principal_hash, observed_root_ids=observed_root_ids)
 
     def note_observed(self, update):
         return self._invoke("note_observed", update)

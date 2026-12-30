@@ -5,6 +5,7 @@ from __future__ import annotations
 from urllib.parse import unquote
 
 from computer_controller.contracts.adapters import AdapterEnumerateRootsResult
+from computer_controller.contracts.base import UNSET, UnsetType
 from computer_controller.contracts.protocols import Cancellation, RootRegistry
 from computer_controller.contracts.roots import (
     RootDiscoveryBatch,
@@ -49,9 +50,18 @@ def normalize_root_discovery(
         service_instance_id=service_instance_id,
         provider=provider,
         provider_generation=result.provider_generation,
-        authoritative=authoritative,
+        authoritative=authoritative and not (
+            isinstance(result, AxEnumerateRootsResult)
+            and result.enumeration_incomplete is True
+        ),
         discovered_at=discovered_at,
         descriptors=list(result.roots),
+        incomplete_processes=(
+            list(result.incomplete_processes)
+            if isinstance(result, AxEnumerateRootsResult)
+            and not isinstance(result.incomplete_processes, UnsetType)
+            else UNSET
+        ),
     )
 
 
@@ -129,8 +139,11 @@ class RootDiscoveryService:
         query: RootQuery,
         *,
         principal_hash: str,
+        observed_root_ids: frozenset[str] | None = None,
     ) -> RootListData:
-        return self._registry.query(query, principal_hash)
+        return self._registry.query(
+            query, principal_hash, observed_root_ids=observed_root_ids
+        )
 
     def cached_metadata(
         self,
