@@ -123,7 +123,7 @@ func checkInstallGuidance(t *testing.T, message string, failAt int) {
 	}
 }
 
-func setupSudoFixture(t *testing.T) string {
+func setupSudoFixture(t *testing.T, mode string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	for name, body := range map[string]string{
@@ -159,7 +159,14 @@ exit "$FIXTURE_STATUS"`,
 		}
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	return dir
+	command := linuxHostSetupCommand(dir, mode != "empty")
+	if mode == "ignore-term" {
+		// Model a writer that cannot handle TERM while opening the unread FIFO.
+		command = "trap '' TERM; exec " + command
+		mode = "cached"
+	}
+	t.Setenv("FIXTURE_MODE", mode)
+	return dir, command
 }
 
 // Model a sudoers rule allowing only the named installer. A password must be
@@ -168,13 +175,13 @@ func TestLinuxSetupClosesPackageStdin(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell fixture")
 	}
-	dir := setupSudoFixture(t)
 	for _, tc := range []struct {
 		name, mode, uid, status, want string
 		exit                          int
 	}{
 		{"prompt", "prompt", "1000", "0", "complete", 0},
 		{"cached", "cached", "1000", "0", "complete", 0},
+		{"unused writer ignores TERM", "ignore-term", "1000", "0", "complete", 0},
 		{"root", "root", "0", "0", "complete", 0},
 		{"no password", "empty", "1000", "0", "complete", 0},
 		{"refused", "refusal", "1000", "0", "", 6},
@@ -184,12 +191,12 @@ func TestLinuxSetupClosesPackageStdin(t *testing.T) {
 		{"script custom status", "cached", "1000", "47", "complete", 47},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			dir, command := setupSudoFixture(t, tc.mode)
 			t.Setenv("FIXTURE_UID", tc.uid)
-			t.Setenv("FIXTURE_MODE", tc.mode)
 			t.Setenv("FIXTURE_STATUS", tc.status)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			proc := exec.CommandContext(ctx, "sh", "-c", linuxHostSetupCommand(dir, tc.mode != "empty"))
+			proc := exec.CommandContext(ctx, "sh", "-c", command)
 			proc.WaitDelay = time.Second
 			if tc.mode != "empty" {
 				proc.Stdin = strings.NewReader("  quote' \\ $  \n")

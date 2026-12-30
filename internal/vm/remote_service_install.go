@@ -1120,8 +1120,11 @@ do {
 // sees EOF even if sudo never asks for a password. Only the pipe carries input.
 const linuxSetupAskpass = `auth=$(mktemp -d "$PWD/.noca-askpass.XXXXXXXX")
 cleanup() {
+  trap '' HUP INT TERM
   if [ -n "${writer:-}" ]; then
-    if [ ! -p "$auth/used" ]; then kill "$writer" 2>/dev/null || :; fi
+    # An unused writer may still be in the shell opening the FIFO, before
+    # it can handle TERM. Stop only this helper's child, then reap it.
+    if [ ! -p "$auth/used" ]; then kill -KILL "$writer" 2>/dev/null || :; fi
     wait "$writer" 2>/dev/null || :
   fi
   rm -f "$auth/input" "$auth/used" "$auth/askpass"
