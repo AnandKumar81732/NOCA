@@ -795,6 +795,8 @@ The `noca sandbox log` command opens a TUI with:
 - **Search/filter** to find specific entries
 - **Auto-scroll** with toggle
 
+The viewer and `noca sandbox log --tail` display terminal control characters from logs as visible escapes. The JSON returned by `noca task logs` preserves the original field values when decoded.
+
 ### Sandbox model settings
 
 Automatic model selection requires no extra steps. For a regular native-agent
