@@ -63,6 +63,18 @@ class NativeRootDescriptor(StrictModel):
         return self
 
 
+class IncompleteRootProcess(StrictModel):
+    """A running process whose roots could not be fully enumerated."""
+
+    pid: Annotated[int, Field(ge=1)]
+    process_generation: Omittable[Annotated[int, Field(ge=1)]] = Field(
+        default_factory=lambda: UNSET
+    )
+
+
+IncompleteRootProcesses = Annotated[list[IncompleteRootProcess], Field(max_length=10_000)]
+
+
 class RootDiscoveryBatch(StrictModel):
     """One provider enumeration before public root identities are assigned."""
 
@@ -74,6 +86,9 @@ class RootDiscoveryBatch(StrictModel):
     authoritative: bool
     discovered_at: Timestamp
     descriptors: Annotated[list[NativeRootDescriptor], Field(max_length=10_000)]
+    incomplete_processes: Omittable[IncompleteRootProcesses] = Field(
+        default_factory=lambda: UNSET
+    )
 
     @model_validator(mode="after")
     def descriptors_match_provider(self):

@@ -499,6 +499,11 @@ class BoundedRootRegistry:
         replacement_reasons: dict[str, RootInvalidationReason],
         now_ns: int,
     ) -> None:
+        incomplete = (
+            set()
+            if isinstance(discovery.incomplete_processes, UnsetType)
+            else {(p.pid, p.process_generation) for p in discovery.incomplete_processes}
+        )
         for root_id, entry in tuple(self._entries.items()):
             record = entry.record
             if (
@@ -506,6 +511,14 @@ class BoundedRootRegistry:
                 or record.principal_hash != discovery.principal_hash
                 or record.descriptor.provider != discovery.provider
                 or record.lifecycle == RootLifecycle.RETIRED
+            ):
+                continue
+            # An unreadable app is not evidence of closure. A confirmed
+            # replacement or worker generation change still invalidates its ID.
+            pid = record.descriptor.pid
+            if root_id not in replacement_reasons and (
+                (pid, record.process_generation) in incomplete
+                or (pid, UNSET) in incomplete
             ):
                 continue
             if record.lifecycle == RootLifecycle.RETIRING:

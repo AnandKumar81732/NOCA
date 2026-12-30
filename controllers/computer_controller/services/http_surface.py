@@ -76,6 +76,18 @@ _WINDOW_ROOT_KINDS = frozenset(
 )
 
 
+def _observed_root_ids(
+    refreshed: dict[str, tuple[RootRecord, ...]],
+) -> frozenset[str]:
+    # Missing records can remain cached during a partial scan. Never use
+    # cached focus or let unseen roots compete for a listing's result limit.
+    return frozenset(
+        root.descriptor.root_id
+        for records in refreshed.values()
+        for root in records
+    )
+
+
 class HttpSurfaceError(RuntimeError):
     pass
 
@@ -153,15 +165,10 @@ class Phase1HttpApplicationService:
             absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
             cancellation=cancellation,
         )
-        # A provider may have failed or only scanned a single process.
-        # Filter to this request's observations before ranking or limiting.
-        observed = frozenset(
-            root.descriptor.root_id
-            for records in refreshed.values()
-            for root in records
-        )
         return self._roots.list_roots(
-            query, principal_hash=principal_hash, observed_root_ids=observed
+            query,
+            principal_hash=principal_hash,
+            observed_root_ids=_observed_root_ids(refreshed),
         )
 
     def semantic_observe(
@@ -186,7 +193,9 @@ class Phase1HttpApplicationService:
                 self._semantic_provider,
             )
         try:
-            root = self._semantic_root(request, principal_hash)
+            root = self._semantic_root(
+                request, principal_hash, observed_root_ids=_observed_root_ids(refreshed)
+            )
             return self._semantic.observe(
                 request,
                 root=root,
@@ -524,6 +533,8 @@ class Phase1HttpApplicationService:
         self,
         request: SemanticObserveRequest,
         principal_hash: str,
+        *,
+        observed_root_ids: frozenset[str] | None = None,
     ) -> RootRecord:
         if isinstance(request.scope, RootScope):
             root = self._roots.require_live(
@@ -535,6 +546,7 @@ class Phase1HttpApplicationService:
             roots = self._roots.list_roots(
                 RootQuery(limit=500),
                 principal_hash=principal_hash,
+                observed_root_ids=observed_root_ids,
             ).roots
             records = [
                 self._roots.require_live(item.root_id, principal_hash=principal_hash)

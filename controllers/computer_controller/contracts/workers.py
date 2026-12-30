@@ -25,7 +25,7 @@ from .actions import (
 )
 from .base import CONTRACT_VERSION, UNSET, Omittable, StrictModel, UnsetType
 from .outcomes import CleanupStatus
-from .roots import NativeRootDescriptor
+from .roots import IncompleteRootProcesses, NativeRootDescriptor
 from .scalars import (
     JsonSafeObject,
     Lane,
@@ -227,6 +227,9 @@ class AxProbeResult(StrictModel):
 class AxEnumerateRootsResult(StrictModel):
     provider_generation: Annotated[int, Field(ge=1)]
     roots: Annotated[list[NativeRootDescriptor], Field(max_length=10_000)]
+    incomplete_processes: Omittable[IncompleteRootProcesses] = Field(
+        default_factory=lambda: UNSET
+    )
 
 
 class AxNormalizedNode(StrictModel):

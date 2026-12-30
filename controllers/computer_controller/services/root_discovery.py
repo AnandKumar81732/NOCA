@@ -5,6 +5,7 @@ from __future__ import annotations
 from urllib.parse import unquote
 
 from computer_controller.contracts.adapters import AdapterEnumerateRootsResult
+from computer_controller.contracts.base import UNSET, UnsetType
 from computer_controller.contracts.protocols import Cancellation, RootRegistry
 from computer_controller.contracts.roots import (
     RootDiscoveryBatch,
@@ -52,6 +53,12 @@ def normalize_root_discovery(
         authoritative=authoritative,
         discovered_at=discovered_at,
         descriptors=list(result.roots),
+        incomplete_processes=(
+            list(result.incomplete_processes)
+            if isinstance(result, AxEnumerateRootsResult)
+            and not isinstance(result.incomplete_processes, UnsetType)
+            else UNSET
+        ),
     )
 
 

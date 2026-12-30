@@ -7,6 +7,7 @@ from computer_controller.contracts.adapters import AdapterEnumerateRootsResult
 from computer_controller.contracts.base import UnsetType
 from computer_controller.contracts.health import ComponentStatus
 from computer_controller.contracts.roots import (
+    IncompleteRootProcess,
     NativeRootDescriptor,
     RootCapability,
     RootDiscoveryBatch,
@@ -22,6 +23,7 @@ from computer_controller.contracts.testing import (
     ManualClock,
     RecordingResourceScheduler,
 )
+from computer_controller.contracts.workers import AxEnumerateRootsResult
 from computer_controller.core.identities import OpaqueIdAuthority, OpaqueIdKind
 from computer_controller.core.physical_input import PhysicalInputAuthority
 from computer_controller.core.resource_lifecycle import (
@@ -799,6 +801,34 @@ class RootSchedulerLifecycleTests(unittest.TestCase):
 
 
 class RootDiscoveryServiceTests(unittest.TestCase):
+    def test_incomplete_scan_protects_only_the_original_process_and_worker(self):
+        for process, worker, expected in (
+            (1, 1, RootLifecycle.ACTIVE),
+            (None, 1, RootLifecycle.ACTIVE),
+            (2, 1, RootLifecycle.RETIRED),
+            (1, 2, RootLifecycle.RETIRED),
+        ):
+            with self.subTest(process=process, worker=worker):
+                fixture = RegistryFixture(durable_grace_ms=0)
+                original, = fixture.reconcile([descriptor(pid=100)])
+                skipped = IncompleteRootProcess(
+                    pid=100, **({"process_generation": process} if process else {})
+                )
+                result = AxEnumerateRootsResult(
+                    provider_generation=worker, roots=[], incomplete_processes=[skipped],
+                )
+                batch = normalize_root_discovery(
+                    AxEnumerateRootsResult.model_validate(result.to_wire(), strict=False),
+                    principal_hash=PRINCIPAL_A,
+                    service_instance_id=fixture.identities.service_instance_id,
+                    provider="synthetic",
+                    authoritative=True,
+                    discovered_at=fixture.clock.wall_timestamp(),
+                )
+                fixture.registry.reconcile(batch, fixture.deadline, fixture.cancellation)
+                saved = fixture.registry.lookup(original.descriptor.root_id, PRINCIPAL_A)
+                self.assertEqual(saved.lifecycle, expected)
+
     def test_visual_desktop_uses_the_physical_input_session_resource(self):
         for identity in ("x11::1", "windows-session:1", "macos-uid:501"):
             with self.subTest(identity=identity):

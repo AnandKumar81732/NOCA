@@ -30,7 +30,11 @@ from computer_controller.contracts.actions import (
 )
 from computer_controller.contracts.base import CONTRACT_VERSION, UNSET, UnsetType
 from computer_controller.contracts.outcomes import CleanupStatus
-from computer_controller.contracts.roots import NativeRootDescriptor, RootCapability
+from computer_controller.contracts.roots import (
+    IncompleteRootProcess,
+    NativeRootDescriptor,
+    RootCapability,
+)
 from computer_controller.contracts.scalars import (
     MAX_SAFE_JSON_INTEGER,
     MouseButton,
@@ -77,6 +81,7 @@ from computer_controller.platforms.native_window_identity import (
 
 MACOS_AX_PROVIDER = "macos_ax"
 MACOS_AX_LOOKS_MAX = 8
+_ROOT_LIMIT = 10_000
 
 
 class MacAxAttribute(str, Enum):
@@ -188,6 +193,7 @@ class MacAxBackend(Protocol):
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        incomplete_processes: list[IncompleteRootProcess] | None = None,
     ) -> tuple[NativeRootDescriptor, ...]: ...
 
     def attribute(
@@ -417,7 +423,7 @@ class PyObjCMacAxBackend:
             }:
                 raise
             return MacAxChildren((), 1, incomplete=True)
-        return MacAxChildren(values, total)
+        return MacAxChildren(values, total if total is not None else 0)
 
     def action_names(
         self,
@@ -528,9 +534,27 @@ class PyObjCMacAxBackend:
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        incomplete_processes: list[IncompleteRootProcess] | None = None,
     ) -> tuple[NativeRootDescriptor, ...]:
         self._require_available()
         self._check_deadline(deadline_ns)
+
+        def mark_incomplete(pid: int, generation: int | None) -> None:
+            if incomplete_processes is None:
+                return
+            if len(incomplete_processes) >= _ROOT_LIMIT:
+                raise MacAxNativeError(
+                    code=AxWorkerErrorCode.NATIVE_ERROR,
+                    category="ax_root_capacity_exceeded",
+                    message="macOS Accessibility process coverage exceeds the scan limit",
+                )
+            incomplete_processes.append(
+                IncompleteRootProcess(
+                    pid=pid,
+                    process_generation=generation if generation is not None else UNSET,
+                )
+            )
+
         roots: list[NativeRootDescriptor] = []
         if pid is None:
             roots.append(
@@ -557,7 +581,8 @@ class PyObjCMacAxBackend:
             ):
                 continue
             process_generation = _macos_process_generation(application)
-            if process_generation is None:
+            if process_generation is None or len(roots) >= _ROOT_LIMIT:
+                mark_incomplete(application_pid, process_generation)
                 continue
             native_application = self._ax.AXUIElementCreateApplication(
                 application_pid
@@ -571,16 +596,20 @@ class PyObjCMacAxBackend:
                 frontmost = self.attribute(
                     native_application, MacAxAttribute.FRONTMOST, deadline_ns
                 )
-                windows, _ = self._bounded_attribute_values(
+                # Reserve the application descriptor before bounding its windows.
+                windows, total = self._bounded_attribute_values(
                     native_application,
                     MacAxAttribute.WINDOWS,
-                    max(0, 10_000 - len(roots)),
+                    _ROOT_LIMIT - len(roots) - 1,
                     deadline_ns,
                 )
             except MacAxNativeError as exc:
                 if exc.code == AxWorkerErrorCode.DEADLINE_EXCEEDED:
                     raise
+                mark_incomplete(application_pid, process_generation)
                 continue
+            if total is None or len(windows) < total:
+                mark_incomplete(application_pid, process_generation)
 
             app_identity = (
                 f"ax:application:{application_pid}:{process_generation}"
@@ -608,8 +637,8 @@ class PyObjCMacAxBackend:
             if bundle_id:
                 app_values["bundle_id"] = bundle_id
             roots.append(NativeRootDescriptor(**app_values))
-            if len(roots) >= 10_000:
-                break
+            if len(roots) >= _ROOT_LIMIT:
+                continue
 
             focused_window = self.attribute(
                 native_application,
@@ -636,10 +665,8 @@ class PyObjCMacAxBackend:
                 if descriptor.transient and not include_transient:
                     continue
                 roots.append(descriptor)
-                if len(roots) >= 10_000:
+                if len(roots) >= _ROOT_LIMIT:
                     break
-            if len(roots) >= 10_000:
-                break
         return tuple(roots)
 
     def _window_descriptor(
@@ -824,7 +851,7 @@ class PyObjCMacAxBackend:
         name: MacAxAttribute,
         limit: int,
         deadline_ns: int,
-    ) -> tuple[tuple[object, ...], int]:
+    ) -> tuple[tuple[object, ...], int | None]:
         self._prepare_call(element, deadline_ns)
         error, count = self._ax.AXUIElementGetAttributeValueCount(
             element,
@@ -836,7 +863,8 @@ class PyObjCMacAxBackend:
             self._ax.kAXErrorNoValue,
             self._ax.kAXErrorNotImplemented,
         }:
-            return (), 0
+            # An unavailable window count cannot confirm an empty window list.
+            return (), None
         if error != self._ax.kAXErrorSuccess:
             self._raise_ax_error(error, f"count_{name.value}", deadline_ns)
         requested = min(max(limit, 0), max(0, int(count)))
@@ -1145,16 +1173,19 @@ class MacAxSemanticWorker:
                 category="ax_provider_mismatch",
                 message="the requested root provider is not macOS Accessibility",
             )
+        incomplete: list[IncompleteRootProcess] = []
         roots = self._backend.enumerate_roots(
             pid=None if isinstance(payload.pid, UnsetType) else payload.pid,
             include_transient=payload.include_transient,
             deadline_ns=request.absolute_deadline_monotonic_ns,
+            incomplete_processes=incomplete,
         )
         return self._success(
             request,
             AxEnumerateRootsResult(
                 provider_generation=self.generation,
                 roots=list(roots),
+                incomplete_processes=incomplete or UNSET,
             ),
         )
 

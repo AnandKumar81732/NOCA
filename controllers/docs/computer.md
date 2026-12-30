@@ -96,8 +96,10 @@ also checks live native conditions.
 Root and window listings show only roots observed during the current request.
 Listings without a PID filter check for closed accessibility windows, including
 dialogs, even when the response hides dialogs. A PID filter leaves other
-processes' saved IDs alone. A missing window can recover its ID if it
-reappears during the reconciliation grace period.
+processes' saved IDs alone. If macOS Accessibility cannot read an application,
+the controller keeps its saved window and dialog IDs. Unobserved windows stay
+out of the current listing and cannot supply the active window for a snapshot.
+Other applications can still report closed windows during the same scan.
 
 Before acting on a retained window snapshot, the worker checks that the original
 window is still available. If the window is gone before the first action, the

@@ -38,7 +38,12 @@ from computer_controller.contracts.outcomes import (
     CleanupStatus,
     ResourceEpochTransition,
 )
-from computer_controller.contracts.roots import RootCapability, RootListData, RootQuery
+from computer_controller.contracts.roots import (
+    IncompleteRootProcess,
+    RootCapability,
+    RootListData,
+    RootQuery,
+)
 from computer_controller.contracts.scalars import Lane, LeaseMode, RootKind
 from computer_controller.contracts.states import (
     ActiveWindowScope,
@@ -299,9 +304,13 @@ class _SemanticRoots:
     def __init__(self, records):
         self.records = {record.descriptor.root_id: record for record in records}
 
-    def list_roots(self, query, *, principal_hash):
+    def list_roots(self, query, *, principal_hash, observed_root_ids=None):
         return RootListData(
-            roots=[record.descriptor for record in self.records.values()],
+            roots=[
+                record.descriptor
+                for key, record in self.records.items()
+                if observed_root_ids is None or key in observed_root_ids
+            ],
             truncated=False,
         )
 
@@ -978,6 +987,29 @@ class HttpAdmissionTests(unittest.TestCase):
         self.assertEqual(client.get(path).json()["data"]["roots"], [])
         again, = client.get(path + "&include_transient=true").json()["data"]["roots"]
         self.assertEqual(again["root_id"], first["root_id"])
+
+    def test_unreadable_window_cannot_supply_cached_focus_for_snapshot(self):
+        client, service = self._observation_client()
+        worker = service._semantic_worker
+        window = build_native_root().model_copy(
+            update={"provider": service._semantic_provider}
+        )
+        worker.send.return_value.data = AxEnumerateRootsResult(
+            provider_generation=1, roots=[window],
+        )
+        path = "/accessibility/snapshot"
+        scope = {"scope": {"type": "active_window"}}
+        self.assertEqual(client.post(path, json=scope).status_code, 200)
+        service._semantic.observe.reset_mock()
+        worker.send.return_value.data = AxEnumerateRootsResult(
+            provider_generation=1,
+            roots=[],
+            incomplete_processes=[IncompleteRootProcess(
+                pid=window.pid, process_generation=window.process_generation,
+            )],
+        )
+        self.assertEqual(client.post(path, json=scope).status_code, 404)
+        service._semantic.observe.assert_not_called()
 
     def test_partial_and_failed_scans_do_not_retire_other_semantic_roots(self):
         client, service = self._observation_client()
