@@ -230,6 +230,8 @@ class AxEnumerateRootsResult(StrictModel):
     incomplete_processes: Omittable[IncompleteRootProcesses] = Field(
         default_factory=lambda: UNSET
     )
+    # Some scans stop before the worker can identify the remaining processes.
+    enumeration_incomplete: Omittable[bool] = Field(default_factory=lambda: UNSET)
 
 
 class AxNormalizedNode(StrictModel):

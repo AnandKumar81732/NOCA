@@ -62,14 +62,18 @@ Visual and semantic states default to a 30-second time to live (TTL). Count/byte
 Root and window listings show only roots observed during the current request.
 Listings without a PID filter check for closed accessibility windows, including
 dialogs, even when the response hides dialogs. A PID filter leaves other
-processes' saved IDs alone. If macOS Accessibility cannot read an application,
-the controller keeps its saved window and dialog IDs. Unobserved windows stay
-out of the current listing and cannot supply the active window for a snapshot.
-Other applications can still report closed windows during the same scan.
+processes' saved IDs alone. On macOS, each application's Accessibility reads
+share a 250 ms budget within the request deadline. A slow application can be
+absent from the results while other applications remain available.
 
-Before acting on a retained window snapshot, the worker checks that the original
-window is still available. If the window is gone before the first action, the
-controller returns HTTP 410 with `root_gone`. Select the intended window again
+On macOS and Linux, an incomplete scan of one process preserves that process's
+saved IDs. A truncated Linux desktop scan also preserves IDs for applications
+the scan could not reach. Unobserved roots stay out of the current listing
+and cannot supply the active window for a snapshot.
+
+Before acting on a saved control, the worker checks its original window even
+when the snapshot covered the whole desktop or application. If the window
+is gone before the first action, the controller returns HTTP 410 with `root_gone`. Select the intended window again
 and take a new snapshot. If the window disappears partway through a batch,
 inspect the individual results before retrying. Earlier actions may have taken
 effect, and the controller skips the remaining actions.

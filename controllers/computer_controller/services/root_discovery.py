@@ -50,7 +50,10 @@ def normalize_root_discovery(
         service_instance_id=service_instance_id,
         provider=provider,
         provider_generation=result.provider_generation,
-        authoritative=authoritative,
+        authoritative=authoritative and not (
+            isinstance(result, AxEnumerateRootsResult)
+            and result.enumeration_incomplete is True
+        ),
         discovered_at=discovered_at,
         descriptors=list(result.roots),
         incomplete_processes=(

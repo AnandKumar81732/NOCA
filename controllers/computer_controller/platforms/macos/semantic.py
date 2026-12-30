@@ -82,6 +82,7 @@ from computer_controller.platforms.native_window_identity import (
 MACOS_AX_PROVIDER = "macos_ax"
 MACOS_AX_LOOKS_MAX = 8
 _ROOT_LIMIT = 10_000
+_APPLICATION_SCAN_BUDGET_NS = 250_000_000
 
 
 class MacAxAttribute(str, Enum):
@@ -180,6 +181,10 @@ class MacAxBackend(Protocol):
     """Native seam. Implementations and AX objects live only in the worker."""
 
     def is_trusted(self) -> bool: ...
+
+    def action_root_locator(
+        self, native: object, *, window: bool, provider_generation: int, deadline_ns: int,
+    ) -> NativeRootLocator | None: ...
 
     def resolve_root(
         self,
@@ -584,90 +589,117 @@ class PyObjCMacAxBackend:
             if process_generation is None or len(roots) >= _ROOT_LIMIT:
                 mark_incomplete(application_pid, process_generation)
                 continue
-            native_application = self._ax.AXUIElementCreateApplication(
-                application_pid
+            # One slow process must not consume the deadline of every other
+            # process. All native reads for this app share the same budget.
+            app_deadline = min(
+                deadline_ns, self._monotonic_ns() + _APPLICATION_SCAN_BUDGET_NS
             )
             try:
-                native_application = self._validate_root(
-                    native_application, deadline_ns
+                observed, incomplete = self._application_roots(
+                    application, application_pid, process_generation,
+                    include_transient=include_transient,
+                    limit=_ROOT_LIMIT - len(roots),
+                    deadline_ns=app_deadline,
                 )
-                # AppKit's isActive can remain cached in this non-AppKit
-                # worker loop. AXFrontmost is a fresh native attribute read.
-                frontmost = self.attribute(
-                    native_application, MacAxAttribute.FRONTMOST, deadline_ns
-                )
-                # Reserve the application descriptor before bounding its windows.
-                windows, total = self._bounded_attribute_values(
-                    native_application,
-                    MacAxAttribute.WINDOWS,
-                    _ROOT_LIMIT - len(roots) - 1,
-                    deadline_ns,
-                )
+                self._check_deadline(app_deadline)
             except MacAxNativeError as exc:
-                if exc.code == AxWorkerErrorCode.DEADLINE_EXCEEDED:
+                self._check_deadline(deadline_ns)
+                if exc.code == AxWorkerErrorCode.PROVIDER_UNAVAILABLE and not self.is_trusted():
                     raise
                 mark_incomplete(application_pid, process_generation)
                 continue
-            if total is None or len(windows) < total:
+            if incomplete:
                 mark_incomplete(application_pid, process_generation)
-
-            app_identity = (
-                f"ax:application:{application_pid}:{process_generation}"
-            )
-            app_name = _bounded_native_text(application.localizedName(), 1_024)
-            bundle_id = _bounded_native_text(application.bundleIdentifier(), 1_024)
-            application_active = (
-                frontmost.state == MacAxAttributeState.VALUE
-                and bool(frontmost.value)
-            )
-            app_values: dict[str, object] = {
-                "provider": MACOS_AX_PROVIDER,
-                "provider_identity": app_identity,
-                "native_surface_identity": f"application:{application_pid}",
-                "pid": application_pid,
-                "process_generation": process_generation,
-                "kind": RootKind.APPLICATION,
-                "active": application_active,
-                "focused": application_active,
-                "transient": False,
-                "capabilities": list(_ROOT_CAPABILITIES),
-            }
-            if app_name:
-                app_values["app_name"] = app_name
-            if bundle_id:
-                app_values["bundle_id"] = bundle_id
-            roots.append(NativeRootDescriptor(**app_values))
-            if len(roots) >= _ROOT_LIMIT:
-                continue
-
-            focused_window = self.attribute(
-                native_application,
-                MacAxAttribute.FOCUSED_WINDOW,
-                deadline_ns,
-            )
-            for index, window in enumerate(windows):
-                self._check_deadline(deadline_ns)
-                descriptor = self._window_descriptor(
-                    window,
-                    index=index,
-                    application_pid=application_pid,
-                    process_generation=process_generation,
-                    app_identity=app_identity,
-                    app_name=app_name,
-                    bundle_id=bundle_id,
-                    focused_window=(
-                        focused_window.value
-                        if application_active and focused_window.state == MacAxAttributeState.VALUE
-                        else None
-                    ),
-                    deadline_ns=deadline_ns,
-                )
-                if descriptor.transient and not include_transient:
-                    continue
-                roots.append(descriptor)
-                if len(roots) >= _ROOT_LIMIT:
-                    break
+            roots.extend(observed)
+        self._check_deadline(deadline_ns)
         return tuple(roots)
+
+    def _application_roots(
+        self,
+        application: object,
+        application_pid: int,
+        process_generation: int,
+        *,
+        include_transient: bool,
+        limit: int,
+        deadline_ns: int,
+    ) -> tuple[list[NativeRootDescriptor], bool]:
+        """Collect one application atomically so a timeout leaves no partial focus."""
+        native_application = self._ax.AXUIElementCreateApplication(application_pid)
+        native_application = self._validate_root(
+            native_application, deadline_ns
+        )
+        # AppKit's isActive can remain cached in this non-AppKit
+        # worker loop. AXFrontmost is a fresh native attribute read.
+        frontmost = self.attribute(
+            native_application, MacAxAttribute.FRONTMOST, deadline_ns
+        )
+        # Reserve the application descriptor before bounding its windows.
+        windows, total = self._bounded_attribute_values(
+            native_application,
+            MacAxAttribute.WINDOWS,
+            limit - 1,
+            deadline_ns,
+        )
+
+        app_identity = (
+            f"ax:application:{application_pid}:{process_generation}"
+        )
+        app_name = _bounded_native_text(application.localizedName(), 1_024)
+        bundle_id = _bounded_native_text(application.bundleIdentifier(), 1_024)
+        application_active = (
+            frontmost.state == MacAxAttributeState.VALUE
+            and bool(frontmost.value)
+        )
+        app_values: dict[str, object] = {
+            "provider": MACOS_AX_PROVIDER,
+            "provider_identity": app_identity,
+            "native_surface_identity": f"application:{application_pid}",
+            "pid": application_pid,
+            "process_generation": process_generation,
+            "kind": RootKind.APPLICATION,
+            "active": application_active,
+            "focused": application_active,
+            "transient": False,
+            "capabilities": list(_ROOT_CAPABILITIES),
+        }
+        if app_name:
+            app_values["app_name"] = app_name
+        if bundle_id:
+            app_values["bundle_id"] = bundle_id
+        roots = [NativeRootDescriptor(**app_values)]
+        incomplete = total is None or len(windows) < total
+        if not windows:
+            return roots, incomplete
+
+        focused_window = self.attribute(
+            native_application,
+            MacAxAttribute.FOCUSED_WINDOW,
+            deadline_ns,
+        )
+        for index, window in enumerate(windows):
+            self._check_deadline(deadline_ns)
+            descriptor = self._window_descriptor(
+                window,
+                index=index,
+                application_pid=application_pid,
+                process_generation=process_generation,
+                app_identity=app_identity,
+                app_name=app_name,
+                bundle_id=bundle_id,
+                focused_window=(
+                    focused_window.value
+                    if application_active and focused_window.state == MacAxAttributeState.VALUE
+                    else None
+                ),
+                deadline_ns=deadline_ns,
+            )
+            if descriptor.transient and not include_transient:
+                continue
+            roots.append(descriptor)
+            if len(roots) >= limit:
+                break
+        return roots, incomplete
 
     def _window_descriptor(
         self,
@@ -822,6 +854,34 @@ class PyObjCMacAxBackend:
                 break
         return _MacAxDesktopRoot(tuple(applications), incomplete)
 
+    def action_root_locator(
+        self, native: object, *, window: bool, provider_generation: int, deadline_ns: int,
+    ) -> NativeRootLocator | None:
+        """Bind a descendant to its exact process and, if present, native window."""
+        self._check_deadline(deadline_ns)
+        error, pid = self._ax.AXUIElementGetPid(native, None)
+        if error != self._ax.kAXErrorSuccess or pid <= 0:
+            return None
+        app = self._appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is None or app.isTerminated():
+            return None
+        generation = _macos_process_generation(app)
+        self._check_deadline(deadline_ns)
+        if generation is None:
+            return None
+        if window:
+            # Window numbers and identifiers may be reused by a replacement.
+            surface = self._window_identity_map().identity((pid, generation), native)
+            identity = f"ax:{pid}:{generation}:{surface}"
+        else:
+            surface = f"application:{pid}"
+            identity = f"ax:application:{pid}:{generation}"
+        return NativeRootLocator(
+            provider=MACOS_AX_PROVIDER, provider_generation=provider_generation,
+            provider_identity=identity, native_surface_identity=surface,
+            pid=pid, process_generation=generation,
+        )
+
     def _decode_attribute_value(
         self,
         name: MacAxAttribute,
@@ -961,11 +1021,19 @@ class _MacAxDesktopRoot:
 
 
 @dataclass(frozen=True)
+class _ActionRoot:
+    native: object
+    locator: NativeRootLocator | None
+    window: bool
+
+
+@dataclass(frozen=True)
 class _LookElement:
     native: object
     locator: NativeElementLocator
     actions: tuple[SemanticActionName, ...]
     protected: bool
+    owner: _ActionRoot | None
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1106,7 @@ class _NodeDraft:
     protected: bool
     provider_identity: str
     token: str
+    owner: _ActionRoot | None = None
 
 
 class MacAxSemanticWorker:
@@ -1218,6 +1287,10 @@ class MacAxSemanticWorker:
                     payload,
                     deadline_ns,
                 )
+                if payload.retain_look and parent is not None:
+                    draft.owner = self._action_root(
+                        draft, drafts[parent].owner, payload.root, deadline_ns
+                    )
             except MacAxNativeError as exc:
                 if (
                     exc.code != AxWorkerErrorCode.DEADLINE_EXCEEDED
@@ -1312,6 +1385,7 @@ class MacAxSemanticWorker:
                     locator=locator,
                     actions=tuple(draft.actions),
                     protected=draft.protected,
+                    owner=draft.owner,
                 )
 
         if look_id is not None:
@@ -1331,6 +1405,32 @@ class MacAxSemanticWorker:
             frontier_indices=sorted(frontier)[:200],
             look_id=look_id or UNSET,
         )
+
+    def _action_root(
+        self, draft: _NodeDraft, parent: _ActionRoot | None,
+        root: NativeRootLocator, deadline_ns: int,
+    ) -> _ActionRoot | None:
+        # Only aggregate scopes need a more specific binding. Descendants share
+        # the top-level window, including controls inside a sheet or group.
+        desktop = isinstance(root.pid, UnsetType)
+        if not desktop and root.native_surface_identity != f"application:{root.pid}":
+            return None
+        if parent is not None and (parent.window or parent.locator is None):
+            return parent
+        window = draft.role in {"window", "dialog", "system_dialog", "sheet", "popover"}
+        if not window and not (desktop and parent is None and draft.role == "application"):
+            return parent
+        locator = self._backend.action_root_locator(
+            draft.native, window=window, provider_generation=root.provider_generation,
+            deadline_ns=deadline_ns,
+        )
+        application = parent.locator if parent is not None else root
+        if locator is not None and not isinstance(application.pid, UnsetType) and (
+            locator.pid != application.pid
+            or locator.process_generation != application.process_generation
+        ):
+            locator = None
+        return _ActionRoot(draft.native, locator, window)
 
     @staticmethod
     def _inherit_visibility(draft: _NodeDraft, ancestors: list[_NodeDraft]) -> None:
@@ -1708,27 +1808,42 @@ class MacAxSemanticWorker:
 
         # A retained element may still accept an action after its window
         # disappears. Check the original root before marking any mutation started.
-        if not isinstance(record.root.pid, UnsetType):
-            try:
-                live = self._backend.resolve_root(
-                    record.root, request.absolute_deadline_monotonic_ns
-                )
-            except MacAxNativeError as exc:
-                if exc.code != AxWorkerErrorCode.ELEMENT_NOT_FOUND:
-                    raise
-                raise MacAxNativeError(
-                    code=AxWorkerErrorCode.ROOT_NOT_FOUND,
-                    category="ax_root_not_found",
-                    message="the original accessibility root is unavailable",
-                ) from exc
-            if not NativeWindowIdentityMap.same_window(record.native_root, live):
+        owner = element.owner
+        locator = owner.locator if owner is not None else record.root
+        retained = owner.native if owner is not None else record.native_root
+        if locator is None or isinstance(locator.pid, UnsetType):
+            raise MacAxNativeError(
+                code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                category="ax_owner_unavailable",
+                message="the original accessibility owner could not be verified",
+            )
+        deadline_ns = request.absolute_deadline_monotonic_ns
+        try:
+            live = self._backend.resolve_root(locator, deadline_ns)
+            if not NativeWindowIdentityMap.same_window(retained, live):
                 raise MacAxNativeError(
                     code=AxWorkerErrorCode.ROOT_NOT_FOUND,
                     category="ax_root_replaced",
                     message="the original accessibility root was replaced",
                 )
-            if self._monotonic_ns() >= request.absolute_deadline_monotonic_ns:
-                raise MacAxDeadlineExceeded()
+            if owner is not None and owner.window:
+                hidden = self._backend.attribute(live, MacAxAttribute.HIDDEN, deadline_ns)
+                if hidden.state == MacAxAttributeState.VALUE and hidden.value:
+                    raise MacAxNativeError(
+                        code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                        category="ax_owner_hidden",
+                        message="the owning accessibility window is hidden",
+                    )
+        except MacAxNativeError as exc:
+            if exc.code != AxWorkerErrorCode.ELEMENT_NOT_FOUND:
+                raise
+            raise MacAxNativeError(
+                code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                category="ax_root_not_found",
+                message="the original accessibility root is unavailable",
+            ) from exc
+        if self._monotonic_ns() >= deadline_ns:
+            raise MacAxDeadlineExceeded()
 
         started = True
         try:

@@ -801,6 +801,30 @@ class RootSchedulerLifecycleTests(unittest.TestCase):
 
 
 class RootDiscoveryServiceTests(unittest.TestCase):
+    def test_truncated_desktop_scan_refreshes_seen_roots_without_retiring_others(self):
+        fixture = RegistryFixture(durable_grace_ms=0)
+        first, other = fixture.reconcile([descriptor(), descriptor("other", pid=200)])
+        result = AxEnumerateRootsResult(
+            provider_generation=1, roots=[descriptor(title="Updated")],
+            enumeration_incomplete=True,
+        )
+        batch = normalize_root_discovery(
+            AxEnumerateRootsResult.model_validate(result.to_wire(), strict=False),
+            principal_hash=PRINCIPAL_A,
+            service_instance_id=fixture.identities.service_instance_id,
+            provider="synthetic",
+            authoritative=True,
+            discovered_at=fixture.clock.wall_timestamp(),
+        )
+        refreshed, = fixture.registry.reconcile(batch, fixture.deadline, fixture.cancellation)
+        self.assertEqual(refreshed.descriptor.root_id, first.descriptor.root_id)
+        self.assertEqual(refreshed.descriptor.title, "Updated")
+        saved = fixture.registry.lookup(other.descriptor.root_id, PRINCIPAL_A)
+        self.assertEqual(saved.lifecycle, RootLifecycle.ACTIVE)
+        fixture.reconcile([descriptor()])
+        saved = fixture.registry.lookup(other.descriptor.root_id, PRINCIPAL_A)
+        self.assertEqual(saved.lifecycle, RootLifecycle.RETIRED)
+
     def test_incomplete_scan_protects_only_the_original_process_and_worker(self):
         for process, worker, expected in (
             (1, 1, RootLifecycle.ACTIVE),

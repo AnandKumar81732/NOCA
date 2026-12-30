@@ -97,12 +97,20 @@ class FakeAtspiBackend:
             )
         return self.root
 
+    def action_root_locator(self, element, *, window, provider_generation, deadline_ns):
+        return provider_root().model_copy(update={
+            "native_surface_identity": (
+                f"accessible-id:{element.identity}" if window else "application:1234"
+            ),
+        })
+
     def enumerate_roots(
         self,
         *,
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
+        coverage=None,
     ) -> tuple[NativeRootDescriptor, ...]:
         roots = [
             NativeRootDescriptor(
@@ -338,6 +346,128 @@ class LinuxAtspiConformanceTests(
         return provider_root()
 
 
+class LinuxAtspiRootDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.desktop = mock.Mock()
+        self.app = mock.Mock()
+        self.app.get_process_id.return_value = 101
+        self.other = mock.Mock()
+        self.other.get_process_id.return_value = 102
+        self.children = {
+            self.desktop: AtspiChildren((self.app, self.other), 2),
+            self.app: AtspiChildren(("first", "second"), 2),
+            self.other: AtspiChildren(("control",), 1),
+        }
+        backend = object.__new__(PyGObjectAtspiBackend)
+        backend._atspi = mock.Mock()
+        backend._atspi.get_desktop.return_value = self.desktop
+        backend._require_ready = mock.Mock()
+        backend.is_ready = lambda deadline: True
+        backend._call = lambda operation, deadline, callback: callback()
+        backend.children = lambda element, limit, deadline: self.children[element]
+        backend.states = lambda element, deadline: frozenset()
+        backend.name = lambda element, deadline: "Fixture"
+        backend.role_name = lambda element, deadline: "frame"
+        backend.identity_hint = lambda element, deadline: element
+        backend.bounds = lambda element, deadline: None
+        backend._process_generation = lambda pid: 77
+        self.backend = backend
+        self.worker = LinuxAtspiSemanticWorker(
+            generation=1, backend=backend, monotonic_ns=lambda: 0
+        )
+        self.addCleanup(self.worker.close)
+
+    def scan(self):
+        response = send(
+            self.worker, AxCommand.ENUMERATE_ROOTS,
+            AxEnumerateRootsPayload(provider=LINUX_ATSPI_PROVIDER, include_transient=True),
+            "scan",
+        )
+        self.assertTrue(response.ok, response.error)
+        return response.data.to_wire()
+
+    def test_missing_or_changed_generation_discards_unverified_process(self):
+        for reads in ((None,), (77, None), (77, 77, None), (77, 77, 88)):
+            with self.subTest(reads=reads):
+                generations = iter(reads)
+                self.backend._process_generation = (
+                    lambda pid: next(generations) if pid == 101 else 77
+                )
+                result = self.scan()
+                self.assertEqual([r.get("pid") for r in result["roots"]], [None, 102, 102])
+                expected = {"pid": 101}
+                if reads[-1] is not None:
+                    expected["process_generation"] = reads[-1]
+                self.assertEqual(result.get("incomplete_processes"), [expected])
+                self.assertNotIn("enumeration_incomplete", result)
+
+    def test_empty_window_list_still_requires_process_recheck(self):
+        self.children[self.app] = AtspiChildren((), 0)
+        generations = iter((77, None))
+        self.backend._process_generation = lambda pid: next(generations) if pid == 101 else 77
+        result = self.scan()
+        self.assertEqual(result.get("incomplete_processes"), [{"pid": 101}])
+        self.assertEqual([r.get("pid") for r in result["roots"]], [None, 102, 102])
+
+    def test_ambiguous_pid_protects_only_that_process(self):
+        self.children[self.desktop] = AtspiChildren((self.app, self.app, self.other), 3)
+        result = self.scan()
+        self.assertEqual(result.get("incomplete_processes"), [{"pid": 101}])
+        self.assertNotIn("enumeration_incomplete", result)
+        self.assertEqual([r.get("pid") for r in result["roots"]], [None, 102, 102])
+
+    def test_partial_window_list_keeps_verified_windows(self):
+        for children in (AtspiChildren(("first",), 2), AtspiChildren(("first",), 1, True)):
+            with self.subTest(children=children):
+                self.children[self.app] = children
+                result = self.scan()
+                self.assertEqual(
+                    result.get("incomplete_processes"),
+                    [{"pid": 101, "process_generation": 77}],
+                )
+                self.assertNotIn("enumeration_incomplete", result)
+                self.assertEqual(
+                    [r["native_surface_identity"] for r in result["roots"] if r["kind"] == "window"],
+                    ["accessible-id:first", "accessible-id:control"],
+                )
+        self.children[self.app] = AtspiChildren((), 0)
+        complete = self.scan()
+        self.assertNotIn("incomplete_processes", complete)
+        self.assertNotIn("enumeration_incomplete", complete)
+
+    def test_incomplete_desktop_or_unknown_pid_cannot_prove_disappearance(self):
+        self.app.get_process_id.return_value = 0
+        for children in (
+            AtspiChildren((self.other,), 2),
+            AtspiChildren((self.other,), 1, True),
+            AtspiChildren((self.app, self.other), 2),
+        ):
+            with self.subTest(children=children):
+                self.children[self.desktop] = children
+                result = self.scan()
+                self.assertIs(result.get("enumeration_incomplete"), True)
+                self.assertEqual([r.get("pid") for r in result["roots"]], [None, 102, 102])
+
+    def test_root_limit_marks_unvisited_processes_incomplete(self):
+        limit = "computer_controller.platforms.linux.semantic._MAX_NATIVE_CHILDREN"
+        with mock.patch(limit, 3):
+            result = self.scan()
+        self.assertEqual(len(result["roots"]), 3)
+        self.assertIs(result.get("enumeration_incomplete"), True)
+        with mock.patch(limit, 6):
+            result = self.scan()
+        self.assertEqual(len(result["roots"]), 6)
+        self.assertNotIn("enumeration_incomplete", result)
+
+    def test_negative_native_child_count_cannot_prove_empty_desktop(self):
+        del self.backend.children  # Use the native child-count reader.
+        self.desktop.get_child_count.return_value = -1
+        self.assertIs(self.scan().get("enumeration_incomplete"), True)
+        self.desktop.get_child_count.return_value = 0
+        self.assertNotIn("enumeration_incomplete", self.scan())
+        self.desktop.get_child_at_index.assert_not_called()
+
+
 class LinuxAtspiSemanticProviderTests(unittest.TestCase):
     def test_worker_enumerates_semantic_roots_for_http_discovery(self):
         worker, _ = worker_for(make_button())
@@ -369,7 +499,7 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
         backend._require_ready = mock.Mock()
         backend._call = lambda operation, deadline, callback: callback()
         backend.children = lambda element, limit, deadline: AtspiChildren(
-            (application,), 1
+            (application,) if element is desktop else (window,), 1
         )
         backend.states = lambda element, deadline: (
             frozenset({"active"})
@@ -379,7 +509,6 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
         backend.name = lambda element, deadline: (
             "Fixture" if element is application else "Main"
         )
-        backend._window_children = lambda element, deadline: [window]
         backend.role_name = lambda element, deadline: "frame"
         backend.identity_hint = lambda element, deadline: "main-window"
         backend.bounds = lambda element, deadline: (10, 20, 300, 200)
@@ -411,13 +540,12 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
         backend._require_ready = mock.Mock()
         backend._call = lambda operation, deadline, callback: callback()
         backend.children = lambda element, limit, deadline: AtspiChildren(
-            (application,), 1
+            (application,) if element is desktop else (window,), 1
         )
         backend.states = lambda element, deadline: (
             frozenset({"active"}) if element is application else frozenset()
         )
         backend.name = lambda element, deadline: "Fixture"
-        backend._window_children = lambda element, deadline: [window]
         backend.role_name = lambda element, deadline: "frame"
         backend.identity_hint = lambda element, deadline: "main-window"
         backend.bounds = lambda element, deadline: (10, 20, 300, 200)
@@ -451,7 +579,7 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
         backend._require_ready = mock.Mock()
         backend._call = lambda operation, deadline, callback: callback()
         backend.children = lambda element, limit, deadline: AtspiChildren(
-            (application,), 1
+            (application,) if element is desktop else tuple(current_windows), 1
         )
         backend.states = lambda element, deadline: (
             frozenset({"active"})
@@ -461,7 +589,6 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
         backend.name = lambda element, deadline: (
             "Fixture" if element is application else "Window"
         )
-        backend._window_children = lambda element, deadline: list(current_windows)
         backend.role_name = lambda element, deadline: "frame"
         backend.identity_hint = lambda element, deadline: None
         backend.bounds = lambda element, deadline: (10, 20, 300, 200)
@@ -814,6 +941,64 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
                     self.assertFalse(result.native_call_started)
                     self.assertFalse(result.native_call_completed)
                     self.assertEqual(calls, [])
+
+    def test_aggregate_press_requires_the_original_owning_window(self):
+        desktop = NativeRootLocator(
+            provider=LINUX_ATSPI_PROVIDER, provider_generation=1,
+            provider_identity="atspi:desktop", native_surface_identity="desktop",
+        )
+        for scope in ("desktop", "application"):
+            for state in ("live", "closed", "replaced", "hidden", "unverified", "reused"):
+                with self.subTest(scope=scope, state=state):
+                    window = NativeNode("dlg", "dialog", children=[make_button()])
+                    app = NativeNode("app", "application", children=[window])
+                    root = NativeNode("desk", "desktop frame", children=[app])
+                    worker, backend = worker_for(root if scope == "desktop" else app)
+                    locator = desktop if scope == "desktop" else provider_root()
+                    if state == "unverified":
+                        backend.action_root_locator = lambda *args, **kwargs: None
+                    tree = observe(worker, root=locator).data
+                    index = len(tree.nodes) - 1
+                    owner, element = owner_and_element(worker, tree, index=index)
+                    if state == "closed":
+                        app.children.clear()
+                    elif state == "replaced":
+                        app.children[:] = [NativeNode("dlg", "dialog", name="New")]
+                    elif state == "hidden":
+                        window.states = {"enabled"}
+
+                    def resolve(root, deadline_ns):
+                        if root == locator:
+                            return backend.root
+                        if (root.native_surface_identity != "accessible-id:dlg"
+                                or not app.children or state == "reused"):
+                            raise LinuxAtspiNativeError(
+                                code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                                category="atspi_root_not_found", message="gone",
+                            )
+                        return app.children[0]
+
+                    backend.resolve_root = resolve
+                    result = send(
+                        worker, AxCommand.DISPATCH_SEMANTIC,
+                        AxDispatchSemanticPayload(
+                            transaction_id="txn_owner", action_index=0,
+                            owner=owner, element=element,
+                            action=PressAction(action="press", target=SemanticRefTarget(
+                                ref=f"@e{index + 1}"
+                            )),
+                        ), "dispatch_aggregate",
+                    )
+                    calls = [c for c in backend.calls if c[0] == "perform_action"]
+                    if state == "live":
+                        self.assertTrue(result.ok, result.error)
+                        self.assertEqual(calls, [("perform_action", "button-ok", 0)])
+                    else:
+                        self.assertFalse(result.ok)
+                        self.assertEqual(result.error.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
+                        self.assertFalse(result.native_call_started)
+                        self.assertFalse(result.native_call_completed)
+                        self.assertEqual(calls, [])
 
     def test_dispatch_fault_preserves_native_start_and_return_facts(self):
         worker, backend = worker_for(make_button())

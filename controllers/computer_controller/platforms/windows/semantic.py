@@ -210,6 +210,8 @@ class WindowsUiaBackend(Protocol):
 
     def resolve_root(self, root: NativeRootLocator, deadline_ns: int) -> object: ...
 
+    def process_generation(self, pid: int, deadline_ns: int) -> int | None: ...
+
     def info(self, element: object, deadline_ns: int) -> UiaElementInfo: ...
 
     def children(self, element: object, limit: int, deadline_ns: int) -> UiaChildren: ...
@@ -971,20 +973,19 @@ class ComtypesUiaBackend:
             message="Windows UI Automation returned a native error",
         )
 
+    def process_generation(self, pid: int, deadline_ns: int) -> int | None:
+        self._check_deadline(deadline_ns)
+        generation = self._process_generation(pid)
+        self._check_deadline(deadline_ns)
+        return generation
+
     def _require_process_identity(
         self, root: NativeRootLocator, deadline_ns: int
     ) -> None:
-        self._check_deadline(deadline_ns)
-        current = (
-            None
-            if isinstance(root.pid, UnsetType)
-            else self._process_generation(root.pid)
-        )
-        self._check_deadline(deadline_ns)
         if (
             isinstance(root.pid, UnsetType)
             or isinstance(root.process_generation, UnsetType)
-            or current != root.process_generation
+            or self.process_generation(root.pid, deadline_ns) != root.process_generation
         ):
             raise self._root_not_found("uia_process_generation_changed")
 
@@ -1037,6 +1038,7 @@ class ComtypesUiaBackend:
 @dataclass(frozen=True)
 class _LookElement:
     native: object
+    action_root: NativeRootLocator | None
     locator: NativeElementLocator
     actions: tuple[SemanticActionName, ...]
     patterns: frozenset[UiaPattern]
@@ -1098,6 +1100,7 @@ class _NativeLookTable:
 @dataclass
 class _NodeDraft:
     native: object
+    action_root: NativeRootLocator | None
     parent_index: int | None
     role: str
     name: SemanticFieldBoundedText4096
@@ -1301,7 +1304,8 @@ class WindowsUiaSemanticWorker:
             native, parent, depth, path = pending.popleft()
             try:
                 draft, was_field_truncated = self._read_node(
-                    native, parent, path, payload, deadline_ns
+                    native, parent, path, payload, deadline_ns,
+                    action_root=payload.root if parent is None else drafts[parent].action_root,
                 )
             except WindowsUiaNativeError as exc:
                 if exc.code != AxWorkerErrorCode.DEADLINE_EXCEEDED or not drafts:
@@ -1380,6 +1384,7 @@ class WindowsUiaSemanticWorker:
                 )
                 elements[draft.token] = _LookElement(
                     native=draft.native,
+                    action_root=draft.action_root,
                     locator=locator,
                     actions=tuple(draft.actions),
                     patterns=draft.patterns,
@@ -1402,6 +1407,25 @@ class WindowsUiaSemanticWorker:
             look_id=look_id or UNSET,
         )
 
+    def _desktop_window_root(
+        self, info: UiaElementInfo, deadline_ns: int
+    ) -> NativeRootLocator | None:
+        hwnd = info.native_window_handle
+        pid = info.process_id
+        if hwnd is None or pid is None or not info.runtime_id:
+            return None
+        generation = self._backend.process_generation(pid, deadline_ns)
+        if generation is None:
+            return None
+        return NativeRootLocator(
+            provider=WINDOWS_UIA_PROVIDER,
+            provider_generation=self.generation,
+            provider_identity=_window_provider_identity(hwnd, info.runtime_id),
+            native_surface_identity=f"window:{hwnd}",
+            pid=pid,
+            process_generation=generation,
+        )
+
     def _read_node(
         self,
         native: object,
@@ -1409,8 +1433,14 @@ class WindowsUiaSemanticWorker:
         path: tuple[int, ...],
         payload: AxObserveSemanticPayload,
         deadline_ns: int,
+        *,
+        action_root: NativeRootLocator | None,
     ) -> tuple[_NodeDraft, bool]:
         info = self._backend.info(native, deadline_ns)
+        # Each immediate desktop child owns its subtree. Nested controls may
+        # have their own HWND, which does not identify the top-level window.
+        if payload.retain_look and parent == 0 and isinstance(payload.root.pid, UnsetType):
+            action_root = self._desktop_window_root(info, deadline_ns)
         patterns = self._optional(
             lambda: self._backend.patterns(native, deadline_ns), frozenset()
         )
@@ -1459,6 +1489,7 @@ class WindowsUiaSemanticWorker:
         return (
             _NodeDraft(
                 native=native,
+                action_root=action_root,
                 parent_index=parent,
                 role=_semantic_role(info.control_type),
                 name=name,
@@ -1625,7 +1656,7 @@ class WindowsUiaSemanticWorker:
     def _dispatch(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
         assert isinstance(payload, AxDispatchSemanticPayload)
-        record, element = self._look_element(payload.owner, payload.element)
+        _, element = self._look_element(payload.owner, payload.element)
         operation = _dispatch_operation(payload, element.actions)
         if element.protected and operation in _PROTECTED_VALUE_MUTATIONS:
             raise WindowsUiaNativeError(
@@ -1661,10 +1692,16 @@ class WindowsUiaSemanticWorker:
             )
         # A retained element may still accept an action after its window
         # disappears. Check the original root before marking any mutation started.
-        if not isinstance(record.root.pid, UnsetType):
+        if element.action_root is None:
+            raise WindowsUiaNativeError(
+                code=AxWorkerErrorCode.ROOT_NOT_FOUND,
+                category="uia_window_identity_unavailable",
+                message="the original UI Automation window could not be verified",
+            )
+        if not isinstance(element.action_root.pid, UnsetType):
             try:
                 self._backend.resolve_root(
-                    record.root, request.absolute_deadline_monotonic_ns
+                    element.action_root, request.absolute_deadline_monotonic_ns
                 )
             except WindowsUiaNativeError as exc:
                 if exc.code != AxWorkerErrorCode.ELEMENT_NOT_FOUND:

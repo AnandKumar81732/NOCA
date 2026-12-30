@@ -3,7 +3,7 @@ from __future__ import annotations
 import pickle
 import platform
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from unittest import mock
 
@@ -105,6 +105,9 @@ class FakeWindowsUiaBackend:
 
     def close(self) -> None:
         self.closed = True
+
+    def process_generation(self, pid: int, deadline_ns: int) -> int | None:
+        return 5678
 
     def enumerate_roots(
         self,
@@ -365,6 +368,7 @@ def request(command: AxCommand, payload, suffix: str, *, deadline: int = 10**20)
 def observe(
     worker: WindowsUiaSemanticWorker,
     *,
+    root: NativeRootLocator | None = None,
     suffix: str = "observe",
     retain: bool = True,
     max_nodes: int = 100,
@@ -377,7 +381,7 @@ def observe(
         request(
             AxCommand.OBSERVE_SEMANTIC,
             AxObserveSemanticPayload(
-                root=semantic_root(),
+                root=semantic_root() if root is None else root,
                 view=SemanticView.TREE,
                 roles=[],
                 states=[],
@@ -1462,6 +1466,66 @@ class ComtypesUiaBackendTests(unittest.TestCase):
         backend._import_error = False
         backend._closed = False
         return backend
+
+    def test_desktop_invoke_rechecks_only_the_original_top_level_window(self):
+        root = NativeRootLocator(
+            provider=WINDOWS_UIA_PROVIDER, provider_generation=1,
+            provider_identity="uia:desktop", native_surface_identity="desktop",
+        )
+        for state in (
+            "live", "closed", "replaced", "pid_reused", "unknown_generation", "no_hwnd",
+        ):
+            with self.subTest(state=state):
+                pane = FakeUiaElement("pane", "ControlType.Pane", hwnd=101, children=[button()])
+                window = FakeUiaElement(
+                    "window", "ControlType.Window",
+                    hwnd=None if state == "no_hwnd" else 100, children=[pane],
+                )
+                other = FakeUiaElement("other", "ControlType.Window", hwnd=200)
+                desktop = FakeUiaElement(
+                    "desktop", "ControlType.Pane", children=[window, other],
+                )
+                # Exercise native identity checks while the stale button remains callable.
+                worker, fake = worker_for(desktop)
+                backend = self.backend()
+                backend._automation = mock.Mock()
+                backend._automation.GetRootElement.return_value = desktop
+                backend._automation.ElementFromHandle.return_value = window
+                backend.info = fake.info
+                fake.resolve_root = backend.resolve_root
+                fake.process_generation = backend.process_generation
+                if state == "unknown_generation":
+                    backend._process_generation = lambda _pid: None
+                observed = observe(worker, root=root)
+                self.assertTrue(observed.ok, observed.error)
+                owner, element = owner_and_element(observed, index=4)
+                fake.calls.clear()
+                if state == "closed":
+                    backend._automation.ElementFromHandle.return_value = None
+                elif state == "replaced":
+                    backend.info = mock.Mock(
+                        return_value=replace(fake.info(window, 0), runtime_id=(99, 100))
+                    )
+                elif state == "pid_reused":
+                    backend._process_generation = lambda _pid: 6789
+                result = dispatch(
+                    worker, owner, element,
+                    InvokeAction(action="invoke", target=SemanticRefTarget(ref="@e5")),
+                    "desktop_window",
+                )
+                self.assertFalse(any(
+                    call[0] in {"enumerate_roots", "children"} for call in fake.calls
+                ))
+                if state == "live":
+                    self.assertTrue(result.ok, result.error)
+                    backend._automation.ElementFromHandle.assert_called_once_with(100)
+                    self.assertEqual(len(fake.performed), 1)
+                else:
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.error.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
+                    self.assertFalse(result.native_call_started)
+                    self.assertFalse(result.native_call_completed)
+                    self.assertEqual(fake.performed, [])
 
     def test_com_initialization_failures_leave_backend_unavailable(self):
         class ComFault(Exception):

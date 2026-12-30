@@ -91,6 +91,9 @@ class FakeMacAxBackend:
     def is_trusted(self) -> bool:
         return self.trusted
 
+    def action_root_locator(self, native, *, window, provider_generation, deadline_ns):
+        return None
+
     def resolve_root(self, root: NativeRootLocator, deadline_ns: int) -> object:
         if root.provider != MACOS_AX_PROVIDER or (
             not self.window_visible and root.native_surface_identity == "window:7"
@@ -390,7 +393,7 @@ class _MacAxHttpTests(unittest.TestCase):
 class MacAxListingTests(_MacAxHttpTests):
     def setUp(self):
         clock = self.clock = ManualClock()
-        backend = object.__new__(PyObjCMacAxBackend)
+        backend = self.backend = object.__new__(PyObjCMacAxBackend)
         backend._monotonic_ns = clock.monotonic_ns
         backend._import_error = False
         backend._appkit = mock.Mock()
@@ -440,6 +443,65 @@ class MacAxListingTests(_MacAxHttpTests):
     def advance_past_grace(self):
         self.clock.advance_ms(
             app.state.runtime_config.durable_root_reconciliation_grace_ms + 1
+        )
+
+    def test_one_slow_application_cannot_consume_the_listing_deadline(self):
+        before = self.listing(include_transient=True)
+        read = self.ax.AXUIElementCopyAttributeValue.side_effect
+
+        def stall(element, name, unused):
+            if element == 101 and name == "AXRole":
+                timeout = self.ax.AXUIElementSetMessagingTimeout.call_args.args[1]
+                self.clock.advance_ns(round(timeout * 1_000_000_000))
+                return self.ax.kAXErrorCannotComplete, None
+            return read(element, name, unused)
+
+        self.ax.AXUIElementCopyAttributeValue.side_effect = stall
+        for params in ({}, {"pid": 101}):
+            with self.subTest(params=params):
+                start = self.clock.monotonic_ns()
+                seen = self.listing(**params)
+                self.assertEqual(self.clock.monotonic_ns() - start, 250_000_000)
+                self.assertNotIn((101, "window"), seen)
+                if not params:
+                    self.assertEqual(seen[102, "window"], before[102, "window"])
+        self.advance_past_grace()
+        self.ax.AXUIElementCopyAttributeValue.side_effect = read
+        self.assertEqual(self.listing(include_transient=True), before)
+
+    def test_window_attributes_share_the_application_budget(self):
+        read = self.ax.AXUIElementCopyAttributeValue.side_effect
+        remaining = []
+
+        def slow_window(element, name, unused):
+            if element == 101 and name == "AXRole":
+                self.clock.advance_ms(200)
+            if element == 701 and name == "AXTitle":
+                timeout = self.ax.AXUIElementSetMessagingTimeout.call_args.args[1]
+                remaining.append(timeout)
+                self.clock.advance_ms(51)
+                return self.ax.kAXErrorCannotComplete, None
+            return read(element, name, unused)
+
+        self.ax.AXUIElementCopyAttributeValue.side_effect = slow_window
+        seen = self.listing()
+        self.assertEqual(remaining, [0.05])
+        self.assertNotIn((101, "window"), seen)
+        self.assertIn((103, "window"), seen)
+
+    def test_short_request_deadline_stays_a_hard_failure(self):
+        def overrun(*args):
+            self.clock.advance_ms(101)
+            return self.ax.kAXErrorCannotComplete, None
+
+        self.ax.AXUIElementCopyAttributeValue.side_effect = overrun
+        with self.assertRaises(MacAxDeadlineExceeded):
+            self.backend.enumerate_roots(
+                pid=None, include_transient=True,
+                deadline_ns=self.clock.monotonic_ns() + 100_000_000,
+            )
+        self.assertAlmostEqual(
+            self.ax.AXUIElementSetMessagingTimeout.call_args.args[1], 0.1,
         )
 
     def test_failed_app_read_preserves_ids_but_confirmed_window_loss_retires(self):
@@ -720,6 +782,7 @@ class MacAxSemanticProviderTests(unittest.TestCase):
 
     def test_native_enumeration_forms_resolvable_descriptors(self):
         backend = object.__new__(PyObjCMacAxBackend)
+        backend._monotonic_ns = lambda: 1
         application = mock.Mock()
         application.processIdentifier.return_value = 123
         application.isTerminated.return_value = False
@@ -1671,6 +1734,118 @@ class MacAxSemanticProviderTests(unittest.TestCase):
         self.assertEqual(len(children.values), 4_999)
         self.assertEqual(children.total_count, 6_000)
         self.assertEqual(ApplicationServices.requested, 4_999)
+
+
+class RetainedOwnerTests(unittest.TestCase):
+    def _retain(self, scope, *, window=True, bound=True, orphan=False):
+        self.button = ax_element("AXButton", title="Save", actions=("AXPress",))
+        group = ax_element("AXGroup", children=(self.button,))
+        self.window = ax_element("AXWindow", children=(group,))
+        self.window.attributes[MacAxAttribute.WINDOW_NUMBER] = 7
+        app = ax_element("AXApplication", children=(self.window if window else group,))
+        desktop = ax_element("AXSystemWide", children=(group if orphan else app,))
+        root = semantic_root()
+        if scope == "desktop":
+            root = NativeRootLocator(
+                provider=MACOS_AX_PROVIDER, provider_generation=1,
+                provider_identity="ax:desktop", native_surface_identity="desktop",
+            )
+        worker, self.backend = worker_for(desktop if scope == "desktop" else app)
+
+        # Use the real worker-local locator and resolver with a synthetic AX API.
+        api = object.__new__(PyObjCMacAxBackend)
+        api._import_error = False
+        api._monotonic_ns = lambda: 1
+        api._ax = mock.Mock(kAXErrorSuccess=0)
+        api._ax.AXUIElementGetPid.return_value = (0, 123) if bound else (-1, 0)
+        api._ax.AXUIElementCreateApplication.return_value = app
+        api._appkit = mock.Mock()
+        running = api._appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_.return_value
+        running.isTerminated.return_value = False
+        self.launched = running.launchDate.return_value.timeIntervalSince1970
+        self.launched.return_value = 0.000001  # process generation 1
+        api.attribute = self.backend.attribute
+        self.windows = api._bounded_attribute_values = mock.Mock(return_value=((self.window,), 1))
+        self.backend.action_root_locator = api.action_root_locator
+        with mock.patch(f"{__name__}.semantic_root", return_value=root):
+            observed = observe(worker)
+        self.assertTrue(observed.ok, observed.error)
+        owner, _ = owner_and_element(observed)
+        node, = [node for node in observed.data.nodes if SemanticActionName.PRESS in node.actions]
+        locator = NativeElementLocator(
+            look_id=owner.look_id,
+            native_element_token=node.native_element_token,
+            provider_node_identity=node.provider_node_identity,
+        )
+        self.backend.resolve_root = api.resolve_root
+        mutation = request(
+            AxCommand.DISPATCH_SEMANTIC,
+            AxDispatchSemanticPayload(
+                transaction_id="txn_mac_owner", action_index=0, owner=owner, element=locator,
+                action=ClickAction(action="click", target=SemanticRefTarget(ref="@e1")),
+            ),
+            "retained_owner",
+        )
+        return lambda: worker.send(mutation)
+
+    def test_window_descendants_require_the_same_live_owner(self):
+        for scope in ("desktop", "application"):
+            for change in ("live", "closed", "hidden", "replaced", "pid_reused", "unbound", "timeout"):
+                with self.subTest(scope=scope, change=change):
+                    dispatch = self._retain(scope, bound=change != "unbound")
+                    if change == "closed":
+                        self.windows.return_value = ((), 0)
+                    elif change == "hidden":
+                        self.window.attributes[MacAxAttribute.HIDDEN] = True
+                    elif change == "replaced":
+                        replacement = ax_element("AXWindow")
+                        replacement.attributes[MacAxAttribute.WINDOW_NUMBER] = 7
+                        self.windows.return_value = ((replacement,), 1)
+                    elif change == "pid_reused":
+                        self.launched.return_value = 2.0
+                    elif change == "timeout":
+                        self.windows.side_effect = MacAxDeadlineExceeded()
+                    response = dispatch()
+                    if change == "live":
+                        self.assertTrue(response.ok, response.error)
+                        self.assertEqual(self.backend.performed, [(self.button, "AXPress")])
+                        self.windows.assert_called_once()
+                        continue
+                    self.assertFalse(response.ok)
+                    self.assertEqual(
+                        response.error.code,
+                        AxWorkerErrorCode.DEADLINE_EXCEEDED if change == "timeout"
+                        else AxWorkerErrorCode.ROOT_NOT_FOUND,
+                    )
+                    self.assertFalse(response.native_call_started)
+                    self.assertFalse(response.native_call_completed)
+                    self.assertEqual(self.backend.performed, [])
+
+    def test_controls_outside_windows_use_the_exact_application(self):
+        for scope in ("desktop", "application"):
+            with self.subTest(scope=scope):
+                dispatch = self._retain(scope, window=False)
+                response = dispatch()
+                self.assertTrue(response.ok, response.error)
+                self.assertEqual(self.backend.performed, [(self.button, "AXPress")])
+                self.windows.assert_not_called()
+
+    def test_desktop_control_without_an_owner_cannot_dispatch(self):
+        dispatch = self._retain("desktop", orphan=True)
+        response = dispatch()
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
+        self.assertFalse(response.native_call_started)
+        self.assertFalse(response.native_call_completed)
+        self.assertEqual(self.backend.performed, [])
+        self.windows.assert_not_called()
+
+    def test_unretained_observation_skips_owner_lookup(self):
+        worker, backend = worker_for(ax_element("AXApplication", children=(ax_element("AXWindow"),)))
+        with mock.patch.object(backend, "action_root_locator") as lookup:
+            response = observe(worker, retain=False)
+        self.assertTrue(response.ok, response.error)
+        lookup.assert_not_called()
 
 
 if __name__ == "__main__":
