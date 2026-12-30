@@ -1156,12 +1156,7 @@ class MacAxSemanticWorker:
                 return self._shutdown(request)
             if request.command == AxCommand.RELEASE_LOOK:
                 return self._release(request)
-            if not self._backend.is_trusted():
-                raise MacAxNativeError(
-                    code=AxWorkerErrorCode.PROVIDER_UNAVAILABLE,
-                    category="accessibility_not_authorized",
-                    message="macOS Accessibility authorization is required",
-                )
+            self._require_trusted()
             if request.command == AxCommand.ENUMERATE_ROOTS:
                 return self._enumerate_roots(request)
             if request.command == AxCommand.OBSERVE_SEMANTIC:
@@ -1202,6 +1197,14 @@ class MacAxSemanticWorker:
     def close(self) -> None:
         self._looks.clear()
         self._closed = True
+
+    def _require_trusted(self) -> None:
+        if not self._backend.is_trusted():
+            raise MacAxNativeError(
+                code=AxWorkerErrorCode.PROVIDER_UNAVAILABLE,
+                category="accessibility_not_authorized",
+                message="macOS Accessibility authorization is required",
+            )
 
     def _probe(self, request: AxRequestEnvelope) -> AxResponseEnvelope:
         payload = request.payload
@@ -1249,6 +1252,9 @@ class MacAxSemanticWorker:
             deadline_ns=request.absolute_deadline_monotonic_ns,
             incomplete_processes=incomplete,
         )
+        if incomplete:
+            # An app timeout can mask revocation during the last native read.
+            self._require_trusted()
         return self._success(
             request,
             AxEnumerateRootsResult(
@@ -1826,7 +1832,7 @@ class MacAxSemanticWorker:
                     category="ax_root_replaced",
                     message="the original accessibility root was replaced",
                 )
-            if owner is not None and owner.window:
+            if locator.native_surface_identity != f"application:{locator.pid}":
                 hidden = self._backend.attribute(live, MacAxAttribute.HIDDEN, deadline_ns)
                 if hidden.state == MacAxAttributeState.VALUE and hidden.value:
                     raise MacAxNativeError(

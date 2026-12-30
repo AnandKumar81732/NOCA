@@ -12,7 +12,7 @@ import secrets
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Protocol
 
@@ -33,7 +33,6 @@ from computer_controller.contracts.actions import (
 from computer_controller.contracts.base import CONTRACT_VERSION, UNSET, UnsetType
 from computer_controller.contracts.outcomes import CleanupStatus
 from computer_controller.contracts.roots import (
-    IncompleteRootProcess,
     NativeRootDescriptor,
     RootCapability,
 )
@@ -78,6 +77,7 @@ from computer_controller.contracts.workers import (
 from computer_controller.platforms.native_window_identity import (
     NativeWindowIdentityMap,
 )
+from computer_controller.platforms.root_coverage import RootCoverage
 
 
 LINUX_ATSPI_PROVIDER = "linux_atspi"
@@ -116,20 +116,6 @@ class AtspiChildren:
     values: tuple[object, ...]
     total_count: int
     incomplete: bool = False
-
-
-@dataclass
-class _RootCoverage:
-    incomplete_processes: list[IncompleteRootProcess] = field(default_factory=list)
-    enumeration_incomplete: bool = False
-
-    def mark_process(self, pid: int, generation: int | None = None) -> None:
-        self.incomplete_processes.append(
-            IncompleteRootProcess(
-                pid=pid,
-                process_generation=generation if generation is not None else UNSET,
-            )
-        )
 
 
 @dataclass(frozen=True)
@@ -192,7 +178,7 @@ class LinuxAtspiBackend(Protocol):
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
-        coverage: _RootCoverage | None = None,
+        coverage: RootCoverage | None = None,
     ) -> tuple[NativeRootDescriptor, ...]: ...
 
     def role_name(self, element: object, deadline_ns: int) -> str: ...
@@ -364,7 +350,7 @@ class PyGObjectAtspiBackend:
         pid: int | None,
         include_transient: bool,
         deadline_ns: int,
-        coverage: _RootCoverage | None = None,
+        coverage: RootCoverage | None = None,
     ) -> tuple[NativeRootDescriptor, ...]:
         self._require_ready(deadline_ns)
         desktop = self._call(
@@ -387,7 +373,7 @@ class PyGObjectAtspiBackend:
                 )
             )
 
-        coverage = coverage or _RootCoverage()
+        coverage = coverage or RootCoverage()
         applications = self.children(desktop, _MAX_NATIVE_CHILDREN, deadline_ns)
         if applications.incomplete or len(applications.values) != applications.total_count:
             coverage.enumeration_incomplete = True
@@ -1118,7 +1104,7 @@ class LinuxAtspiSemanticWorker:
                 category="atspi_provider_mismatch",
                 message="the requested root provider is not Linux AT-SPI",
             )
-        coverage = _RootCoverage()
+        coverage = RootCoverage()
         roots = self._backend.enumerate_roots(
             pid=None if isinstance(payload.pid, UnsetType) else payload.pid,
             include_transient=payload.include_transient,
@@ -1465,7 +1451,8 @@ class LinuxAtspiSemanticWorker:
                     category="atspi_root_replaced",
                     message="the original accessibility root was replaced",
                 )
-            if owner is not None and owner.window:
+            # Explicit window snapshots use the root itself as the owner.
+            if locator.native_surface_identity != f"application:{locator.pid}":
                 states = self._backend.states(live, deadline_ns)
                 if "defunct" in states or "showing" not in states:
                     raise LinuxAtspiNativeError(

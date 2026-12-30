@@ -61,22 +61,24 @@ Visual and semantic states default to a 30-second time to live (TTL). Count/byte
 
 Root and window listings show only roots observed during the current request.
 Listings without a PID filter check for closed accessibility windows, including
-dialogs, even when the response hides dialogs. A PID filter leaves other
-processes' saved IDs alone. On macOS, each application's Accessibility reads
-share a 250 ms budget within the request deadline. A slow application can be
-absent from the results while other applications remain available.
+dialogs, even when the response hides dialogs. A PID filter limits the search
+to one process. On macOS, each application's Accessibility reads share a 250 ms
+budget within the request deadline. A slow application can be absent from the
+results while other applications remain available.
 
-On macOS and Linux, an incomplete scan of one process preserves that process's
-saved IDs. A truncated Linux desktop scan also preserves IDs for applications
-the scan could not reach. Unobserved roots stay out of the current listing
-and cannot supply the active window for a snapshot.
+If a scan cannot read one process, the controller preserves its saved IDs.
+On Linux and Windows, a scan that ends early or cannot identify a process
+also preserves IDs for windows it could not account for. A confirmed change
+of worker, process or window still invalidates the old IDs. Unobserved roots
+stay out of the current listing and cannot supply focus for a snapshot.
 
 Before acting on a saved control, the worker checks its original window even
-when the snapshot covered the whole desktop or application. If the window
-is gone before the first action, the controller returns HTTP 410 with `root_gone`. Select the intended window again
-and take a new snapshot. If the window disappears partway through a batch,
-inspect the individual results before retrying. Earlier actions may have taken
-effect, and the controller skips the remaining actions.
+when the snapshot covered the whole desktop or application. If that window
+is gone or hidden before the first action, the controller returns HTTP 410
+with `root_gone`. Select the intended window again and take a new snapshot.
+If the window disappears partway through a batch, inspect the individual
+results before retrying. Earlier actions may have taken effect, and the
+controller skips the remaining actions.
 
 ### Visual capture and artifacts
 

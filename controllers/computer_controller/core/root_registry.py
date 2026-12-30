@@ -205,7 +205,9 @@ class BoundedRootRegistry:
                 results.append(record)
                 result_native.append((root_id, item))
 
-            if discovery.authoritative:
+            # A partial scan can prove a replacement even when it cannot
+            # establish that an unobserved window closed.
+            if discovery.authoritative or replacement_reasons:
                 self._retire_missing_locked(
                     discovery,
                     seen,
@@ -517,7 +519,8 @@ class BoundedRootRegistry:
             # replacement or worker generation change still invalidates its ID.
             pid = record.descriptor.pid
             if root_id not in replacement_reasons and (
-                (pid, record.process_generation) in incomplete
+                not discovery.authoritative
+                or (pid, record.process_generation) in incomplete
                 or (pid, UNSET) in incomplete
             ):
                 continue
@@ -660,6 +663,16 @@ class BoundedRootRegistry:
         by_provider_identity: dict[str, list[NativeRootDescriptor]] = defaultdict(
             list
         )
+        # On PID reuse every old window belongs to the previous process.
+        # Provider identities and native tokens may both have changed.
+        generations: dict[int, set[int]] = defaultdict(set)
+        for native, _ in decisions:
+            if isinstance(native.pid, int) and isinstance(native.process_generation, int):
+                generations[native.pid].add(native.process_generation)
+        if not isinstance(discovery.incomplete_processes, UnsetType):
+            for process in discovery.incomplete_processes:
+                if isinstance(process.process_generation, int):
+                    generations[process.pid].add(process.process_generation)
         for native in new_items:
             by_surface[self._surface_key(native)].append(native)
             by_provider_identity[native.provider_identity].append(native)
@@ -676,6 +689,11 @@ class BoundedRootRegistry:
                     RootInvalidationReason.PROVIDER_GENERATION_CHANGED
                 )
                 continue
+            pid = record.descriptor.pid
+            observed = generations.get(pid) if isinstance(pid, int) else None
+            if observed and len(observed) == 1 and record.process_generation not in observed:
+                result[root_id] = RootInvalidationReason.PROCESS_GENERATION_CHANGED
+                continue
             if entry.identity_key in ambiguous_keys:
                 result[root_id] = RootInvalidationReason.AMBIGUOUS_IDENTITY
                 continue
@@ -685,11 +703,7 @@ class BoundedRootRegistry:
                     result[root_id] = RootInvalidationReason.AMBIGUOUS_IDENTITY
                     continue
                 native = surface_candidates[0]
-                if record.provider_generation != discovery.provider_generation:
-                    result[root_id] = (
-                        RootInvalidationReason.PROVIDER_GENERATION_CHANGED
-                    )
-                elif (
+                if (
                     self._optional_int(record.descriptor.pid)
                     == self._optional_int(native.pid)
                     and self._optional_int(record.process_generation)

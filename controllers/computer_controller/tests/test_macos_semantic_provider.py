@@ -409,6 +409,7 @@ class MacAxListingTests(_MacAxHttpTests):
         workspace.runningApplications.return_value = applications
         ax = self.ax = backend._ax = mock.Mock(
             kAXErrorSuccess=0, kAXErrorCannotComplete=-25204, kAXErrorNoValue=-25212,
+            kAXErrorAPIDisabled=-25211,
         )
         ax.AXIsProcessTrusted.return_value = True
         ax.AXUIElementCreateApplication.side_effect = lambda pid: pid
@@ -503,6 +504,26 @@ class MacAxListingTests(_MacAxHttpTests):
         self.assertAlmostEqual(
             self.ax.AXUIElementSetMessagingTimeout.call_args.args[1], 0.1,
         )
+
+    def test_permission_loss_at_last_app_timeout_rejects_partial_listing(self):
+        read = self.ax.AXUIElementCopyAttributeValue.side_effect
+
+        def revoke(element, name, unused):
+            if element == 704 and name == "AXSize":
+                self.ax.AXIsProcessTrusted.return_value = False
+                self.clock.advance_ms(251)
+                return self.ax.kAXErrorAPIDisabled, None
+            return read(element, name, unused)
+
+        self.ax.AXUIElementCopyAttributeValue.side_effect = revoke
+        response = app.state.semantic_worker.send(request(
+            AxCommand.ENUMERATE_ROOTS,
+            AxEnumerateRootsPayload(provider=MACOS_AX_PROVIDER, include_transient=True),
+            "revoked_during_final_read",
+            deadline=self.clock.monotonic_ns() + 1_000_000_000,
+        ))
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, AxWorkerErrorCode.PROVIDER_UNAVAILABLE)
 
     def test_failed_app_read_preserves_ids_but_confirmed_window_loss_retires(self):
         before = self.listing(include_transient=True)
@@ -603,6 +624,18 @@ class RetainedWindowActionTests(_MacAxHttpTests):
 
     def test_hidden_window_refuses_retained_press_without_screenshot(self):
         self._press(hidden=True, screenshot=False)
+
+    def test_still_listed_but_hidden_window_refuses_retained_press(self):
+        self.backend.root.attributes[MacAxAttribute.HIDDEN] = True
+        response = self.client.post("/actions", json=self.press)
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(response.json()["error"]["code"], "root_gone")
+        self.assertEqual(self.backend.performed, [])
+
+    def test_minimized_window_without_hidden_attribute_accepts_retained_press(self):
+        self.backend.root.attributes.pop(MacAxAttribute.HIDDEN)
+        self.backend.root.attributes[MacAxAttribute.MINIMIZED] = True
+        self._press(hidden=False, screenshot=False)
 
     def test_live_window_accepts_retained_press_after_screenshot(self):
         self._press(hidden=False, screenshot=True)

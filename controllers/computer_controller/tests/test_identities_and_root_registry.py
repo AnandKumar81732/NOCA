@@ -808,6 +808,98 @@ class RootDiscoveryServiceTests(unittest.TestCase):
             provider_generation=1, roots=[descriptor(title="Updated")],
             enumeration_incomplete=True,
         )
+        refreshed, = self._partial_scan(fixture, result)
+        self.assertEqual(refreshed.descriptor.root_id, first.descriptor.root_id)
+        self.assertEqual(refreshed.descriptor.title, "Updated")
+        saved = fixture.registry.lookup(other.descriptor.root_id, PRINCIPAL_A)
+        self.assertEqual(saved.lifecycle, RootLifecycle.ACTIVE)
+        fixture.reconcile([descriptor()])
+        saved = fixture.registry.lookup(other.descriptor.root_id, PRINCIPAL_A)
+        self.assertEqual(saved.lifecycle, RootLifecycle.RETIRED)
+
+    def test_truncated_scan_invalidates_the_previous_worker_even_with_no_roots(self):
+        fixture = RegistryFixture(durable_grace_ms=2_000)
+        old, dialog = fixture.reconcile([
+            descriptor(), descriptor("dialog", kind=RootKind.DIALOG, transient=True)
+        ])
+        unrelated, = fixture.reconcile([descriptor()], principal_hash=PRINCIPAL_B)
+        self._partial_scan(fixture, AxEnumerateRootsResult(
+            provider_generation=2, roots=[], enumeration_incomplete=True,
+        ))
+        self.assertEqual(
+            fixture.registry.lookup(old.descriptor.root_id, PRINCIPAL_A).lifecycle,
+            RootLifecycle.RETIRING,
+        )
+        self.assertEqual(
+            fixture.registry.lookup(dialog.descriptor.root_id, PRINCIPAL_A).lifecycle,
+            RootLifecycle.RETIRED,
+        )
+        self.assertEqual(
+            [event.reason for event in fixture.registry.drain_events()],
+            [RootInvalidationReason.PROVIDER_GENERATION_CHANGED] * 2,
+        )
+        self.assertEqual(
+            fixture.registry.lookup(unrelated.descriptor.root_id, PRINCIPAL_B).lifecycle,
+            RootLifecycle.ACTIVE,
+        )
+        fixture.clock.advance_ms(2_001)
+        self.assertEqual(
+            fixture.registry.lookup(old.descriptor.root_id, PRINCIPAL_A).lifecycle,
+            RootLifecycle.RETIRED,
+        )
+
+    def test_partial_scan_invalidates_only_a_confirmed_process_replacement(self):
+        # On PID reuse, both the provider identity and native surface can change.
+        new_app = descriptor("new-app", kind=RootKind.APPLICATION, process_generation=2)
+        for roots, skipped, replaced in (
+            ([new_app], [], True),
+            ([], [IncompleteRootProcess(pid=100, process_generation=2)], True),
+            ([], [IncompleteRootProcess(pid=100, process_generation=1)], False),
+            ([], [IncompleteRootProcess(pid=100)], False),
+        ):
+            with self.subTest(roots=roots, skipped=skipped):
+                fixture = RegistryFixture(durable_grace_ms=0)
+                window, dialog, other = fixture.reconcile([
+                    descriptor(), descriptor("dialog", kind=RootKind.DIALOG, transient=True),
+                    descriptor("other", pid=200),
+                ])
+                self._partial_scan(fixture, AxEnumerateRootsResult(
+                    provider_generation=1, roots=roots, enumeration_incomplete=True,
+                    incomplete_processes=skipped,
+                ))
+                for saved in (window, dialog, other):
+                    record = fixture.registry.lookup(saved.descriptor.root_id, PRINCIPAL_A)
+                    self.assertEqual(
+                        record.lifecycle,
+                        RootLifecycle.RETIRED if replaced and saved is not other
+                        else RootLifecycle.ACTIVE,
+                    )
+                self.assertEqual(
+                    [event.reason for event in fixture.registry.drain_events()],
+                    [RootInvalidationReason.PROCESS_GENERATION_CHANGED] * (2 if replaced else 0),
+                )
+
+    def test_partial_scan_replaces_only_the_changed_native_surface(self):
+        fixture = RegistryFixture(durable_grace_ms=0)
+        window, other = fixture.reconcile([descriptor(), descriptor("other")])
+        self._partial_scan(fixture, AxEnumerateRootsResult(
+            provider_generation=1, roots=[descriptor(surface="replacement")],
+            enumeration_incomplete=True,
+        ))
+        self.assertEqual(
+            fixture.registry.lookup(window.descriptor.root_id, PRINCIPAL_A).lifecycle,
+            RootLifecycle.RETIRED,
+        )
+        self.assertEqual(
+            fixture.registry.lookup(other.descriptor.root_id, PRINCIPAL_A).lifecycle,
+            RootLifecycle.ACTIVE,
+        )
+        self.assertEqual(
+            fixture.registry.drain_events()[0].reason, RootInvalidationReason.NATIVE_REPLACED
+        )
+
+    @staticmethod
+    def _partial_scan(fixture, result):
         batch = normalize_root_discovery(
             AxEnumerateRootsResult.model_validate(result.to_wire(), strict=False),
             principal_hash=PRINCIPAL_A,
@@ -816,14 +908,7 @@ class RootDiscoveryServiceTests(unittest.TestCase):
             authoritative=True,
             discovered_at=fixture.clock.wall_timestamp(),
         )
-        refreshed, = fixture.registry.reconcile(batch, fixture.deadline, fixture.cancellation)
-        self.assertEqual(refreshed.descriptor.root_id, first.descriptor.root_id)
-        self.assertEqual(refreshed.descriptor.title, "Updated")
-        saved = fixture.registry.lookup(other.descriptor.root_id, PRINCIPAL_A)
-        self.assertEqual(saved.lifecycle, RootLifecycle.ACTIVE)
-        fixture.reconcile([descriptor()])
-        saved = fixture.registry.lookup(other.descriptor.root_id, PRINCIPAL_A)
-        self.assertEqual(saved.lifecycle, RootLifecycle.RETIRED)
+        return fixture.registry.reconcile(batch, fixture.deadline, fixture.cancellation)
 
     def test_incomplete_scan_protects_only_the_original_process_and_worker(self):
         for process, worker, expected in (
@@ -841,15 +926,7 @@ class RootDiscoveryServiceTests(unittest.TestCase):
                 result = AxEnumerateRootsResult(
                     provider_generation=worker, roots=[], incomplete_processes=[skipped],
                 )
-                batch = normalize_root_discovery(
-                    AxEnumerateRootsResult.model_validate(result.to_wire(), strict=False),
-                    principal_hash=PRINCIPAL_A,
-                    service_instance_id=fixture.identities.service_instance_id,
-                    provider="synthetic",
-                    authoritative=True,
-                    discovered_at=fixture.clock.wall_timestamp(),
-                )
-                fixture.registry.reconcile(batch, fixture.deadline, fixture.cancellation)
+                self._partial_scan(fixture, result)
                 saved = fixture.registry.lookup(original.descriptor.root_id, PRINCIPAL_A)
                 self.assertEqual(saved.lifecycle, expected)
 

@@ -904,7 +904,7 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
             "provider_identity": "atspi:1234:1:accessible-id:main",
             "native_surface_identity": "accessible-id:main",
         })
-        for state in ("live", "gone", "replaced"):
+        for state in ("live", "gone", "replaced", "hidden", "defunct"):
             with self.subTest(state=state):
                 window = NativeNode("main", "frame", children=[make_button()])
                 worker, backend = worker_for(window)
@@ -918,6 +918,10 @@ class LinuxAtspiSemanticProviderTests(unittest.TestCase):
                     )
                 elif state == "replaced":
                     backend.root = NativeNode("main", "frame", name="Replacement")
+                elif state == "hidden":
+                    window.states.discard("showing")
+                elif state == "defunct":
+                    window.states.add("defunct")
 
                 result = send(
                     worker,
