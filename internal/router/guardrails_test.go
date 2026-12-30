@@ -4,10 +4,12 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -167,6 +169,64 @@ func testGuardrailsStatus(input string) string {
 		return "modified"
 	}
 	return "passed"
+}
+
+func TestGuardrailsBatchLimits(t *testing.T) {
+	pair := []string{"a", "b"}
+	blanks := []string{"", " "}
+	full := strings.Split(strings.Repeat("x", maxGuardrailChecks), "")
+	for _, tc := range []struct {
+		name    string
+		prompts []string
+		suffix  string
+		decoded bool
+		budget  int
+		want    []string
+		wantErr bool
+	}{
+		{"exact check limit", full, "", false, len(full), full, false},
+		{"repeated suffix and newline fit", pair, "尾", false, 10, pair, false},
+		{"repeated suffix one byte over", pair, "尾", false, 9, nil, true},
+		{"plain blanks cost nothing", blanks, " ", false, 0, nil, false},
+		{"nonblank suffix requires checks", blanks, "x", false, 5, blanks, false},
+		{"decoded whitespace requires checks", blanks, "", true, 1, blanks, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inputs := guardrailInputs{prompts: tc.prompts, suffix: tc.suffix}
+			got, err := inputs.promptsToCheck(t.Context(), tc.decoded, tc.budget)
+			if (err != nil) != tc.wantErr || !slices.Equal(got, tc.want) {
+				t.Fatalf("promptsToCheck() = %q, %v, want %q, error %t", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestGuardrailsBatchPreflightStopsBeforeDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		cancel bool
+		want   int
+	}{
+		{"too many checks", `{"model":"alias","prompt":[` + strings.Repeat(`"hi",`, maxGuardrailChecks) + `"last"]}`, false, 400},
+		{"cancelled blank batch", `{"model":"alias","prompt":["","  "],"suffix":" "}`, true, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls guardrailCalls
+			proxy := newGuardrailsTestProxy(t, &calls)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/completions", strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, r)
+			if w.Code != tc.want || calls.upstream.Load() != 0 || len(calls.takeInputs()) != 0 {
+				t.Fatalf("expected HTTP %d with no policy or model calls, got HTTP %d", tc.want, w.Code)
+			}
+		})
+	}
 }
 
 func TestGuardrailsFailsClosed(t *testing.T) {

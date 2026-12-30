@@ -8,6 +8,8 @@ This initial integration checks text input only. It does not inspect model outpu
 
 The router checks each prompt in a batch separately, in order, using the same rules as a single prompt. For each check, it appends any non-empty `suffix` to that prompt after a newline. All checks share the configured guardrail timeout. If any prompt is blocked, the entire request returns HTTP 403. If a check fails or times out, the request returns HTTP 503. The provider receives the batch once, only after all checks pass.
 
+With guardrails enabled, a batch can require up to 128 checks and 25 MiB of checked UTF-8 text. The router counts the suffix and its preceding newline for each check. It skips a plain text prompt when both the prompt and suffix are empty or whitespace only. Decoded token prompts always count. If either limit is exceeded, the router returns HTTP 400 before contacting the guardrail service or provider. Split the batch into smaller requests.
+
 ## Legacy token IDs
 
 A token ID has meaning only within a particular model’s vocabulary. To accept token IDs on a guarded legacy route, obtain the trusted local `.tiktoken` mergeable-rank file for the provider’s **exact model**. Verify its SHA-256 against a trusted release. Add a top-level `tokenizers` entry to `~/.noca/router.yaml` using the provider name, then the model name from the route. Replace both example names, the absolute path and checksum.

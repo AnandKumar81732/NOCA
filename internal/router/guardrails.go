@@ -20,6 +20,9 @@ import (
 // encode a single input byte as a six-byte Unicode escape.
 const guardrailsResponseOverhead = 1 << 20
 
+// Bound the number of policy requests a single inference request can trigger.
+const maxGuardrailChecks = 128
+
 func (p *Proxy) guardInference(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, target resolvedRoute) ([]byte, bool) {
 	if !target.guardrails.Enabled {
 		return body, true
@@ -62,12 +65,22 @@ func (p *Proxy) checkGuardrails(w http.ResponseWriter, r *http.Request, payload 
 	// under one deadline and forward the batch only after every check passes.
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
-	for _, input := range inputs.prompts {
+	prompts, err := inputs.promptsToCheck(ctx, decoded, maxRequestBody)
+	if ctx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "guardrail_unavailable", "input guardrail check cancelled or timed out")
+		return false
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "guardrail_input_unsupported", err.Error())
+		return false
+	}
+	for _, input := range prompts {
+		if ctx.Err() != nil {
+			writeError(w, http.StatusServiceUnavailable, "guardrail_unavailable", "input guardrail check cancelled or timed out")
+			return false
+		}
 		if inputs.suffix != "" {
 			input += "\n" + inputs.suffix
-		}
-		if !decoded && strings.TrimSpace(input) == "" {
-			continue
 		}
 		if !p.checkGuardrailInput(ctx, w, cfg, input) {
 			return false
@@ -159,6 +172,31 @@ type guardrailInputs struct {
 	prompts []string
 	// Keep the shared suffix separate so a large suffix is only copied one prompt at a time.
 	suffix string
+}
+
+// Validate the whole batch before the first policy call. Count a shared
+// suffix once per check, without copying it or rescanning it for blank prompts.
+func (inputs guardrailInputs) promptsToCheck(ctx context.Context, decoded bool, remaining int) ([]string, error) {
+	suffixSize := len(inputs.suffix)
+	if suffixSize > 0 {
+		suffixSize++ // newline between prompt and suffix
+	}
+	skipBlank := !decoded && strings.TrimSpace(inputs.suffix) == ""
+	prompts := make([]string, 0, min(len(inputs.prompts), maxGuardrailChecks))
+	for _, prompt := range inputs.prompts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if skipBlank && strings.TrimSpace(prompt) == "" {
+			continue
+		}
+		if len(prompts) >= maxGuardrailChecks || len(prompt)+suffixSize > remaining {
+			return nil, errors.New("guardrail batch exceeds the check or input size limit; split the batch")
+		}
+		remaining -= len(prompt) + suffixSize
+		prompts = append(prompts, prompt)
+	}
+	return prompts, nil
 }
 
 func guardrailsUserInputs(path string, payload map[string]any) (guardrailInputs, error) {
