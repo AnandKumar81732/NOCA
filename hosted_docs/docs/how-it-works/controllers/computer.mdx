@@ -60,7 +60,10 @@ Use `GET /accessibility/roots` for provider discovery or `GET /accessibility/win
 Visual and semantic states default to a 30-second time to live (TTL). Count/byte limits and native accessibility-object retention can make a state unusable sooner. The controller protects an accepted transaction's base record during execution, without extending its freshness for later requests. Effective bounds are listed in [Controller configuration](/docs/how-it-works/controllers/configuration).
 
 Root and window listings show only roots observed during the current request.
-A filtered listing can omit a live window without invalidating its saved ID.
+Listings without a PID filter check for closed accessibility windows, including
+dialogs, even when the response hides dialogs. A PID filter leaves other
+processes' saved IDs alone. A missing window can recover its ID if it
+reappears during the reconciliation grace period.
 
 Before acting on a retained window snapshot, the worker checks that the original
 window is still available. If the window is gone before the first action, the

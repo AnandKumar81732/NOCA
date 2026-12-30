@@ -15,6 +15,7 @@ from computer_controller.contracts.adapters import (
     AdapterPlatform,
 )
 from computer_controller.contracts.base import UNSET
+from computer_controller.contracts.config import RuntimeConfig
 from computer_controller.contracts.errors import ErrorCode, build_error
 from computer_controller.contracts.execution import (
     CoordinatorCompleted,
@@ -47,6 +48,7 @@ from computer_controller.contracts.states import (
     VisualCaptureData,
     VisualCaptureQuery,
 )
+from computer_controller.contracts.testing import ManualClock
 from computer_controller.contracts.testing.builders import (
     build_native_root,
     build_outcome,
@@ -430,7 +432,7 @@ class HttpRootRefreshTests(unittest.TestCase):
         )
 
         service, _ = self._service(visual_adapter=mock.Mock())
-        service._refresh_roots = mock.Mock(return_value={"visual-http-test"})
+        service._refresh_roots = mock.Mock(return_value={"visual-http-test": ()})
         service._visual_root = mock.Mock(return_value=mock.Mock())
         service._scheduler.acquire.return_value = mock.Mock(
             lease_id="lease_capture", epochs=[mock.Mock(resource_key="window:test", epoch=0)]
@@ -523,7 +525,7 @@ class HttpRootRefreshTests(unittest.TestCase):
         semantic = mock.Mock()
         semantic.observe.return_value = object()
         service, _ = self._service(semantic_service=semantic)
-        service._refresh_roots = mock.Mock(return_value={"semantic-http-test"})
+        service._refresh_roots = mock.Mock(return_value={"semantic-http-test": ()})
         service._semantic_root = mock.Mock(return_value=mock.Mock())
 
         service.semantic_observe(
@@ -538,7 +540,7 @@ class HttpRootRefreshTests(unittest.TestCase):
 
     def test_visual_capture_refresh_includes_transient_roots(self):
         service, _ = self._service(visual_adapter=mock.Mock())
-        service._refresh_roots = mock.Mock(return_value={"visual-http-test"})
+        service._refresh_roots = mock.Mock(return_value={"visual-http-test": ()})
         service._visual_root = mock.Mock(side_effect=RootNotFoundError())
 
         with self.assertRaises(HttpRootNotFound):
@@ -894,6 +896,70 @@ class HttpAdmissionTests(unittest.TestCase):
                 self.assertEqual(
                     [r["provider"] for r in after], [service._visual_provider]
                 )
+
+    def test_default_list_reclaims_closed_semantic_windows_after_retention(self):
+        from computer_controller.core import lifespan
+
+        clock = ManualClock()
+        config = RuntimeConfig(root_registry_entries_max=3)
+        with (
+            mock.patch.object(lifespan, "SystemClock", return_value=clock),
+            mock.patch.object(lifespan, "get_runtime_config", return_value=config),
+        ):
+            client, service = self._observation_client()
+        worker = service._semantic_worker
+        registry = client.app.state.root_registry
+        for index in range(3, 7):
+            window = build_native_root(index).model_copy(
+                update={"provider": service._semantic_provider}
+            )
+            worker.send.return_value.data = AxEnumerateRootsResult(
+                provider_generation=1, roots=[window],
+            )
+            self.assertEqual(client.get("/accessibility/windows").status_code, 200)
+            worker.send.return_value.data = AxEnumerateRootsResult(
+                provider_generation=1, roots=[],
+            )
+            worker.send.reset_mock()
+            self.assertEqual(client.get("/screenshot/").status_code, 200)
+            worker.send.assert_not_called()
+            self.assertEqual(client.get("/accessibility/roots").status_code, 200)
+            worker.send.assert_called_once()
+            clock.advance_ms(config.durable_root_reconciliation_grace_ms)
+            self.assertEqual(registry.diagnostics().retired, 1)
+            clock.advance_ms(config.retired_root_ttl_ms)
+            self.assertEqual(registry.diagnostics().entries, 1)
+
+    def test_cached_semantic_roots_cannot_crowd_desktop_out_of_screenshot(self):
+        client, service = self._observation_client()
+        desktop = build_native_root(kind=RootKind.DESKTOP).model_copy(
+            update={
+                "active": False,
+                "focused": False,
+                "capabilities": [RootCapability.VISUAL_OBSERVE],
+            }
+        )
+        service._visual_adapter.enumerate_roots.return_value = AdapterEnumerateRootsResult(
+            provider_generation=1, roots=[desktop],
+        )
+        worker = service._semantic_worker
+        worker.send.return_value.data = AxEnumerateRootsResult(
+            provider_generation=1,
+            roots=[
+                build_native_root(i).model_copy(update={"provider": service._semantic_provider})
+                for i in range(2, 502)
+            ],
+        )
+        self.assertEqual(client.get("/accessibility/roots").status_code, 200)
+        worker.send.return_value.data = AxEnumerateRootsResult(
+            provider_generation=1, roots=[],
+        )
+        worker.send.reset_mock()
+        self.assertEqual(client.get("/screenshot/").status_code, 200)
+        worker.send.assert_not_called()
+        chosen = service._visual_capture.capture.call_args.kwargs["root"]
+        self.assertEqual(chosen.descriptor.kind, RootKind.DESKTOP)
+        self.assertEqual(chosen.descriptor.provider, service._visual_provider)
 
     def test_default_list_hides_but_preserves_live_dialog_identity(self):
         client, service = self._observation_client()

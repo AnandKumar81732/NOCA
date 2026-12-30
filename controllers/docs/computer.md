@@ -94,7 +94,10 @@ processes can change the UI without updating those epochs, so action preflight
 also checks live native conditions.
 
 Root and window listings show only roots observed during the current request.
-A filtered listing can omit a live window without invalidating its saved ID.
+Listings without a PID filter check for closed accessibility windows, including
+dialogs, even when the response hides dialogs. A PID filter leaves other
+processes' saved IDs alone. A missing window can recover its ID if it
+reappears during the reconciliation grace period.
 
 Before acting on a retained window snapshot, the worker checks that the original
 window is still available. If the window is gone before the first action, the

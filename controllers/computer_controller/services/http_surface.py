@@ -153,8 +153,8 @@ class Phase1HttpApplicationService:
             absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
             cancellation=cancellation,
         )
-        # A filtered scan can say what it saw, not which other roots are gone.
-        # Limit this response to fresh observations without retiring cached IDs.
+        # A provider may have failed or only scanned a single process.
+        # Filter to this request's observations before ranking or limiting.
         observed = frozenset(
             root.descriptor.root_id
             for records in refreshed.values()
@@ -288,7 +288,9 @@ class Phase1HttpApplicationService:
                 self._visual_provider,
             )
         try:
-            root = self._visual_root(query, principal_hash)
+            root = self._visual_root(
+                query, principal_hash, refreshed[self._visual_provider]
+            )
         except RootNotFoundError:
             requested = (
                 query.root_id
@@ -434,7 +436,6 @@ class Phase1HttpApplicationService:
     ) -> dict[str, tuple[RootRecord, ...]]:
         refreshed: dict[str, tuple[RootRecord, ...]] = {}
         pid = None if isinstance(query.pid, UnsetType) else query.pid
-        authoritative = pid is None and query.include_transient
         if self._visual_adapter is not None and self._visual_provider is not None:
             try:
                 result = self._visual_adapter.enumerate_roots(
@@ -463,7 +464,7 @@ class Phase1HttpApplicationService:
                     result,
                     principal_hash=principal_hash,
                     provider=self._visual_provider,
-                    authoritative=authoritative,
+                    authoritative=pid is None and query.include_transient,
                     discovered_at=self._clock.wall_timestamp(),
                     absolute_deadline_monotonic_ns=(
                         absolute_deadline_monotonic_ns
@@ -473,6 +474,9 @@ class Phase1HttpApplicationService:
         if not include_semantic:
             return refreshed
         if self._semantic_worker is not None and self._semantic_provider is not None:
+            # Screenshots skip semantic discovery. Reconcile all roots in the
+            # existing unscoped scan and filter dialogs in the response.
+            # A PID-scoped scan cannot establish what disappeared elsewhere.
             request_id = self._identities.new_request_id()
             try:
                 response = self._semantic_worker.send(
@@ -486,7 +490,7 @@ class Phase1HttpApplicationService:
                         worker_generation=self._semantic_worker.generation,
                         payload=AxEnumerateRootsPayload(
                             provider=self._semantic_provider,
-                            include_transient=query.include_transient,
+                            include_transient=pid is None or query.include_transient,
                             **({"pid": pid} if pid is not None else {}),
                         ),
                     )
@@ -505,7 +509,7 @@ class Phase1HttpApplicationService:
                     response.data,
                     principal_hash=principal_hash,
                     provider=self._semantic_provider,
-                    authoritative=authoritative,
+                    authoritative=pid is None,
                     discovered_at=self._clock.wall_timestamp(),
                     absolute_deadline_monotonic_ns=(
                         absolute_deadline_monotonic_ns
@@ -637,6 +641,7 @@ class Phase1HttpApplicationService:
         self,
         query: VisualCaptureQuery,
         principal_hash: str,
+        visual_roots: tuple[RootRecord, ...],
     ) -> RootRecord:
         if not isinstance(query.root_id, UnsetType):
             candidates = [
@@ -647,7 +652,11 @@ class Phase1HttpApplicationService:
             ]
         else:
             roots = self._roots.list_roots(
-                RootQuery(limit=500), principal_hash=principal_hash
+                RootQuery(limit=500),
+                principal_hash=principal_hash,
+                observed_root_ids=frozenset(
+                    root.descriptor.root_id for root in visual_roots
+                ),
             ).roots
             records = [
                 self._roots.require_live(item.root_id, principal_hash=principal_hash)
