@@ -948,6 +948,10 @@ printf 'secret\n' | noca vm add \
 
 `--password-stdin` is the documented password path for non-interactive `vm add` because the password does not appear in argv, process listings, or wrapper command strings. For safer automation, pipe the value from a secret manager instead of typing the secret directly into shell history.
 
+For password-based remote Linux installation, NOCA sends the password through SSH standard input. During setup, a temporary sudo askpass helper reads it from a private pipe. The helper contains no password. Sudo runs `./noca-host-setup.sh` directly with its input closed, including when authorization is cached.
+
+NOCA withholds output from steps that receive the password. If staging fails, check the account’s sudo credentials and permissions. If host setup fails, check the host prerequisites and permission to run the installer with `sudo -E` before retrying.
+
 After `noca vm create` or `noca vm add`, the CLI prints a ready-to-copy `noca sandbox link <sandbox-name> <vm-name>` hint. That link controls the sticky `services.base_host` rewrite inside the sandbox.
 
 A VM can be linked to only one sandbox at a time. If it is already in use, unlink the current sandbox before reusing that VM. This prevents 2 harnesses from acting on a machine at the same time.
