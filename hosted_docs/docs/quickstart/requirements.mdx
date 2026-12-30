@@ -41,9 +41,15 @@ The managed gateway accepts an **absolute `unix://` Docker endpoint**. It uses `
 
 Set `DOCKER_HOST` before `gateway start` and keep the same endpoint for subsequent image/sandbox commands. The operator must have permission to use the socket. The engine must run Linux containers on amd64 or arm64; the gateway selects its supervisor for the engine's reported architecture.
 
+The engine's Linux kernel must provide **Landlock ABI v3 or newer** (Linux 6.2+ with `landlock` in the active LSM list), which OpenShell uses to confine every sandbox. On macOS this is the kernel of the engine's Linux VM. `noca gateway start` checks the engine before creating a gateway and stops with the detected kernel and LSM list when Landlock is not enabled. To check an engine yourself, confirm that this output includes `landlock`:
+
+```bash
+docker run --rm --mount type=bind,src=/sys/kernel/security,dst=/run/security,readonly busybox cat /run/security/lsm
+```
+
 ### Docker on macOS
 
-For Colima's default profile:
+Use Colima. **Docker Desktop for macOS is not supported for sandboxes:** its Linux VM does not enable Landlock, so `noca gateway start` rejects its socket. For Colima's default profile:
 
 ```bash
 colima start
@@ -52,7 +58,7 @@ docker info
 docker ps
 ```
 
-For another Colima profile or Docker installation, substitute its actual absolute socket path. Colima supplies the Linux VM and Docker engine in this example; another Docker installation can provide the same Unix-socket interface.
+For another Colima profile or Docker installation, substitute its actual absolute socket path. Colima supplies the Linux VM and Docker engine in this example; another Docker installation works only if its Linux kernel provides Landlock as described above.
 
 ### Cosign lookup
 

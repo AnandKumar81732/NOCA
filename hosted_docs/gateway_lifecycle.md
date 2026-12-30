@@ -155,7 +155,7 @@ Status and info are observations and do not take the mutation lock. The current 
 
 ## Phase 0: prerequisites and binary resolution
 
-On the first `noca gateway start`, NOCA resolves three OpenShell `v0.1.4` components:
+On the first `noca gateway start`, NOCA checks Docker (described below) and then resolves three OpenShell `v0.1.4` components:
 
 1. the host `openshell` CLI;
 2. the host `openshell-gateway` service executable;
@@ -171,9 +171,11 @@ The resolved absolute paths and their actual file hashes are copied into the gat
 
 Docker is mandatory for first-time provisioning. `DOCKER_HOST` defaults to `unix:///var/run/docker.sock`; when supplied, it must remain an absolute Unix socket URL. NOCA runs `docker info --format {{.Architecture}}` against that exact socket, records the normalized socket and returned architecture, and resolves the matching sandbox supervisor. A TCP Docker endpoint is rejected.
 
+Before resolving any OpenShell component, NOCA runs one pinned, disposable BusyBox container on that engine. It reads the kernel release and `/sys/kernel/security/lsm` through a read-only mount; on macOS, it also resolves the native callback host. Provisioning stops without creating state if the LSM list omits `landlock` or the kernel predates Linux 5.13, because OpenShell sandboxes require Landlock ABI v3 or newer. An unreadable LSM list is not treated as proof of absence. On native Linux, a failed probe does not block provisioning. Docker Desktop for macOS fails this check.
+
 ## Phase 1: clean-state preflight
 
-After resolving binaries, Docker, name, and a candidate port, first-time provisioning canonicalizes and creates the managed root. It then performs a fail-closed preflight before provisioning gateway files.
+After checking Docker and resolving binaries, name, and a candidate port, first-time provisioning canonicalizes and creates the managed root. It then performs a fail-closed preflight before provisioning gateway files.
 
 Preflight inventories the platform's relevant user services, every process holding the intended `openshell.db`, and every listener on the allocated port. It refuses to proceed if:
 
