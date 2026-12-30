@@ -297,6 +297,52 @@ class RootRegistryReconciliationTests(unittest.TestCase):
             reasons,
         )
 
+    def test_delayed_discovery_cannot_replace_a_newer_worker(self):
+        for authoritative in (False, True):
+            with self.subTest(authoritative=authoritative):
+                fixture = RegistryFixture(durable_grace_ms=0)
+                old, = fixture.reconcile([descriptor()])
+                delayed = fixture.batch([descriptor(title="Old")], authoritative=authoritative)
+                current, = fixture.reconcile([descriptor(title="New")], provider_generation=2)
+                fixture.registry.drain_events()
+
+                self.assertEqual(
+                    fixture.registry.reconcile(delayed, fixture.deadline, fixture.cancellation),
+                    (),
+                )
+                self.assertEqual(fixture.registry.drain_events(), ())
+                self.assertEqual(
+                    fixture.registry.lookup(current.descriptor.root_id, PRINCIPAL_A), current
+                )
+                self.assertEqual(
+                    fixture.registry.lookup(old.descriptor.root_id, PRINCIPAL_A).lifecycle,
+                    RootLifecycle.RETIRED,
+                )
+                again, = fixture.reconcile([descriptor()], provider_generation=2)
+                self.assertEqual(again.descriptor.root_id, current.descriptor.root_id)
+
+    def test_empty_restart_still_blocks_delayed_results_after_cleanup(self):
+        fixture = RegistryFixture(durable_grace_ms=0, retired_ttl_ms=1)
+        fixture.reconcile([descriptor()])
+        fixture.reconcile([], provider_generation=2, authoritative=False)
+        fixture.clock.advance_ms(2)
+        self.assertEqual(fixture.registry.diagnostics().entries, 0)
+        self.assertEqual(fixture.reconcile([descriptor()], provider_generation=1), ())
+        # The worker is shared across principals, but independent of other providers.
+        self.assertEqual(fixture.reconcile([descriptor()], principal_hash=PRINCIPAL_B), ())
+        other = descriptor().model_copy(update={"provider": "other"})
+        batch = fixture.batch([]).model_copy(update={"provider": "other", "descriptors": [other]})
+        records = fixture.registry.reconcile(batch, fixture.deadline, fixture.cancellation)
+        self.assertEqual(len(records), 1)
+
+    def test_stale_batch_is_ignored_before_capacity_checks(self):
+        fixture = RegistryFixture(max_entries=1)
+        active, = fixture.reconcile([descriptor()], provider_generation=2)
+        self.assertEqual(fixture.reconcile([descriptor("old")], provider_generation=1), ())
+        self.assertEqual(
+            fixture.registry.lookup(active.descriptor.root_id, PRINCIPAL_A), active
+        )
+
     def test_ambiguous_duplicate_identity_never_matches_an_old_mapping(self):
         fixture = RegistryFixture()
         old = fixture.reconcile([descriptor()])[0]

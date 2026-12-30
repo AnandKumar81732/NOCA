@@ -98,6 +98,9 @@ class BoundedRootRegistry:
         self._retired_ttl_ns = retired_ttl_ms * 1_000_000
         self._durable_grace_ns = durable_grace_ms * 1_000_000
         self._lifecycle_sink = lifecycle_sink
+        # One counter per configured provider, shared across principals. It
+        # survives empty scans and cleanup of the last retired root.
+        self._provider_generations: dict[str, int] = {}
         self._entries: dict[str, _RootEntry] = {}
         self._application_ids: dict[tuple[object, ...], str] = {}
         self._lock = threading.RLock()
@@ -130,6 +133,13 @@ class BoundedRootRegistry:
             )
 
         with self._lock:
+            # Native calls finish outside the registry lock. A delayed result
+            # from a replaced worker must not republish its roots.
+            if discovery.provider_generation < self._provider_generations.get(
+                discovery.provider, 0
+            ):
+                cancellation.checkpoint(absolute_deadline_monotonic_ns)
+                return ()
             now_ns = self._clock.monotonic_ns()
             self._cleanup_locked(now_ns)
             cancellation.checkpoint(absolute_deadline_monotonic_ns)
@@ -165,6 +175,7 @@ class BoundedRootRegistry:
                     "root discovery would exceed ROOT_REGISTRY_ENTRIES_MAX"
                 )
 
+            self._provider_generations[discovery.provider] = discovery.provider_generation
             replacement_reasons = self._replacement_reasons_locked(
                 discovery,
                 decisions,

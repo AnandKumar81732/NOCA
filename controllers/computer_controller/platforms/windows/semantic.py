@@ -1737,26 +1737,8 @@ class WindowsUiaSemanticWorker:
             )
         pattern = _pattern_for_operation(operation, element.patterns)
         argument = _operation_argument(payload, operation)
-        if operation == SemanticActionName.FOCUS:
-            focus = self._backend.focus_state(
-                element.native, request.absolute_deadline_monotonic_ns
-            )
-            if focus.focusable is not True or focus.enabled is not True:
-                raise WindowsUiaNativeError(
-                    code=AxWorkerErrorCode.OPERATION_UNSUPPORTED,
-                    category="uia_focus_not_authorized",
-                    message="the target is not enabled and keyboard-focusable",
-                )
-        if operation in _PROTECTED_VALUE_MUTATIONS and self._backend.is_protected(
-            element.native, request.absolute_deadline_monotonic_ns
-        ):
-            raise WindowsUiaNativeError(
-                code=AxWorkerErrorCode.PROTECTED_VALUE,
-                category="protected_value",
-                message="protected Windows UI Automation values cannot be changed",
-            )
-        # A retained element may still accept an action after its window
-        # disappears. Check the original root before marking any mutation started.
+        # A stale control can fail even a property read. Verify its window
+        # first so a closed window is reported as root loss.
         if element.action_root is None:
             raise WindowsUiaNativeError(
                 code=AxWorkerErrorCode.ROOT_NOT_FOUND,
@@ -1780,6 +1762,26 @@ class WindowsUiaSemanticWorker:
             if self._monotonic_ns() >= request.absolute_deadline_monotonic_ns:
                 raise WindowsUiaDeadlineExceeded()
 
+        if operation == SemanticActionName.FOCUS:
+            focus = self._backend.focus_state(
+                element.native, request.absolute_deadline_monotonic_ns
+            )
+            if focus.focusable is not True or focus.enabled is not True:
+                raise WindowsUiaNativeError(
+                    code=AxWorkerErrorCode.OPERATION_UNSUPPORTED,
+                    category="uia_focus_not_authorized",
+                    message="the target is not enabled and keyboard-focusable",
+                )
+        if operation in _PROTECTED_VALUE_MUTATIONS and self._backend.is_protected(
+            element.native, request.absolute_deadline_monotonic_ns
+        ):
+            raise WindowsUiaNativeError(
+                code=AxWorkerErrorCode.PROTECTED_VALUE,
+                category="protected_value",
+                message="protected Windows UI Automation values cannot be changed",
+            )
+        if self._monotonic_ns() >= request.absolute_deadline_monotonic_ns:
+            raise WindowsUiaDeadlineExceeded()
         try:
             self._backend.perform(
                 element.native,

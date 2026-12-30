@@ -1217,6 +1217,85 @@ class WindowsUiaSemanticProviderTests(
         self.assertEqual(backend.performed, [])
         self.assertFalse(any(call[0] == "enumerate_roots" for call in backend.calls))
 
+    def test_window_loss_takes_precedence_over_a_stale_control(self):
+        target = SemanticRefTarget(ref="@e2")
+        for check, action in (
+            ("focus_state", FocusAction(action="focus", target=target)),
+            ("is_protected", SetTextAction(action="set_text", target=target, text="new")),
+        ):
+            for window_gone in (True, False):
+                with self.subTest(check=check, window_gone=window_gone):
+                    edit = FakeUiaElement(
+                        "edit", "ControlType.Edit", focusable=True, patterns={UiaPattern.VALUE},
+                    )
+                    worker, backend = worker_for(
+                        FakeUiaElement("window", "ControlType.Window", hwnd=100, children=[edit])
+                    )
+                    owner, element = owner_and_element(observe(worker), index=1)
+                    backend.calls.clear()
+                    backend.failures[check] = WindowsUiaNativeError(
+                        code=AxWorkerErrorCode.ELEMENT_NOT_FOUND,
+                        category="uia_element_unavailable", message="control gone",
+                    )
+                    if window_gone:
+                        backend.failures["resolve_root"] = WindowsUiaNativeError(
+                            code=AxWorkerErrorCode.ELEMENT_NOT_FOUND,
+                            category="uia_element_unavailable", message="window gone",
+                        )
+
+                    result = dispatch(worker, owner, element, action, "stale_control")
+
+                    expected = (
+                        AxWorkerErrorCode.ROOT_NOT_FOUND if window_gone
+                        else AxWorkerErrorCode.ELEMENT_NOT_FOUND
+                    )
+                    self.assertEqual(result.error.code, expected)
+                    self.assertEqual((check, "edit") in backend.calls, not window_gone)
+                    self.assertFalse(result.native_call_started)
+                    self.assertFalse(result.native_call_completed)
+                    self.assertEqual(backend.performed, [])
+
+    def test_deadline_during_root_resolution_prevents_control_reads(self):
+        clock = mock.Mock(return_value=0)
+        worker, backend = worker_for(button(), monotonic_ns=clock)
+        owner, element = owner_and_element(observe(worker))
+
+        def resolve(root, deadline_ns, *, require_visible):
+            clock.return_value = deadline_ns
+            return backend.root
+
+        backend.resolve_root = resolve
+        backend.calls.clear()
+        result = dispatch(
+            worker, owner, element,
+            FocusAction(action="focus", target=SemanticRefTarget(ref="@e1")),
+            "late_window",
+        )
+        self.assertEqual(result.error.code, AxWorkerErrorCode.DEADLINE_EXCEEDED)
+        self.assertEqual(backend.calls, [])
+        self.assertFalse(result.native_call_started)
+        self.assertEqual(backend.performed, [])
+
+    def test_deadline_after_control_preflight_prevents_mutation(self):
+        clock = mock.Mock(return_value=0)
+        worker, backend = worker_for(button(), monotonic_ns=clock)
+        owner, element = owner_and_element(observe(worker))
+
+        def focus_state(element, deadline_ns):
+            clock.return_value = deadline_ns
+            return UiaFocusState(enabled=True, focusable=True, focused=False)
+
+        backend.focus_state = focus_state
+        result = dispatch(
+            worker, owner, element,
+            FocusAction(action="focus", target=SemanticRefTarget(ref="@e1")),
+            "late_focus",
+        )
+        self.assertEqual(result.error.code, AxWorkerErrorCode.DEADLINE_EXCEEDED)
+        self.assertFalse(result.native_call_started)
+        self.assertFalse(result.native_call_completed)
+        self.assertEqual(backend.performed, [])
+
     def test_native_fault_and_deadline_preserve_causal_facts(self):
         worker, backend = worker_for(button())
         response = observe(worker)
