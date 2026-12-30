@@ -25,6 +25,7 @@ from computer_controller.contracts.states import (
 )
 from computer_controller.contracts.stores import NativeLookOwner
 from computer_controller.contracts.targets import SemanticRefTarget
+from computer_controller.contracts.testing import ManualClock
 from computer_controller.contracts.testing.semantic_conformance import (
     SemanticProviderConformanceMixin,
 )
@@ -358,9 +359,15 @@ def owner_and_element(response) -> tuple[NativeLookOwner, NativeElementLocator]:
 
 class RetainedWindowActionTests(unittest.TestCase):
     def setUp(self):
+        # Keep the controller and both fake providers on the same time base
+        # regardless of the host's uptime.
+        clock = ManualClock()
+        self.enterContext(mock.patch.object(native, "time", clock))
         self.button = ax_element("AXButton", title="Save", actions=("AXPress",))
         self.backend = FakeMacAxBackend(ax_element("AXWindow", children=(self.button,)))
-        worker = MacAxSemanticWorker(generation=1, backend=self.backend)
+        worker = MacAxSemanticWorker(
+            generation=1, backend=self.backend, monotonic_ns=clock.monotonic_ns
+        )
         self.api = FakeMacApi()
         self.api.windows_value = (
             native.MacWindow(7, 123, 1, native.MacRect(5, 5, 50, 30), 0, 1, True, 1),
@@ -372,6 +379,7 @@ class RetainedWindowActionTests(unittest.TestCase):
         admission = auth._TokenAdmission("sha256:" + hashlib.sha256(b"fixture").hexdigest(), scopes)
         self.enterContext(mock.patch.object(auth, "_load_tokens", return_value=[admission]))
         with (
+            mock.patch.object(lifespan, "SystemClock", return_value=clock),
             mock.patch.object(lifespan, "platform", mock.Mock(system=lambda: "Darwin")),
             mock.patch.object(lifespan, "resolve_desktop_resource_key", return_value="desktop:fixture"),
             mock.patch.object(lifespan, "Slot0SemanticWorkerSupervisor", return_value=worker),
