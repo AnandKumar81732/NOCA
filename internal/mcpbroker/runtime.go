@@ -28,7 +28,8 @@ func VerifyRuntime(ctx context.Context, dockerHost, instance, gateway, workspace
 	defer cancel()
 	args := []string{"--host", dockerHost, "ps", "--filter", "label=openshell.ai/sandbox-id=" + instance,
 		"--filter", "label=openshell.ai/sandbox-namespace=" + gateway,
-		"--filter", "label=openshell.ai/sandbox-workspace=" + workspace, "--format", "{{.ID}}"}
+		"--filter", "label=openshell.ai/sandbox-workspace=" + workspace,
+		"--filter", "label=openshell.ai/isolation-role=sandbox", "--format", "{{.ID}}"}
 	output, err := exec.CommandContext(ctx, "docker", args...).Output()
 	containers := strings.Fields(string(output))
 	if err != nil || len(containers) != 1 {

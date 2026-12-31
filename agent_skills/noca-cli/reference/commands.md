@@ -9,7 +9,7 @@
 
 ## Gateway
 
-- `noca gateway start` creates or restarts the one NOCA-managed OpenShell `v0.1.4` user service.
+- `noca gateway start` creates or restarts the one NOCA-managed OpenShell `v0.1.12` user service.
 - `noca gateway status` shows gateway status and connection information.
 - `noca gateway info` shows managed gateway details.
 - `noca gateway select <gateway>` accepts only the exact gateway recorded in the managed manifest and restores/selects its registration.

@@ -26,6 +26,7 @@ type managedRuntime interface {
 	gatewayCommandRunner
 	EnsureBinary(context.Context) (string, error)
 	EnsureGatewayBinary(context.Context) (string, error)
+	EnsureDockerDriverBinary(context.Context) (string, error)
 	EnsureSandboxBinary(context.Context, string) (string, error)
 	RunWithEnv(context.Context, map[string]string, ...string) (openshell.Result, error)
 	CurrentCompatibility() openshell.Compatibility

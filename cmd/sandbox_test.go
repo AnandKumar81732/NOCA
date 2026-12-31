@@ -1161,6 +1161,10 @@ func (f *fakeGatewayRuntime) EnsureGatewayBinary(context.Context) (string, error
 	return "/tmp/openshell-gateway", nil
 }
 
+func (f *fakeGatewayRuntime) EnsureDockerDriverBinary(context.Context) (string, error) {
+	return "/tmp/openshell-driver-docker", nil
+}
+
 func (f *fakeGatewayRuntime) EnsureSandboxBinary(context.Context, string) (string, error) {
 	return "/tmp/openshell-sandbox", nil
 }

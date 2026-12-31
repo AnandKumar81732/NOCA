@@ -54,7 +54,7 @@ The CLI does not execute the agent's planning loop. Task records and execution h
 
 #### OpenShell managed gateway
 
-NOCA uses OpenShell `v0.1.4` and creates sandboxes in its default workspace. It provisions one managed user service with TLS, mTLS user RPC authorization, OpenShell-managed sandbox bearer tokens, gateway signing keys, a persisted Docker Unix endpoint, and a digest-pinned supervisor.
+NOCA uses OpenShell `v0.1.12` and creates sandboxes in its default workspace. It provisions one managed user service with TLS, mTLS user RPC authorization, OpenShell-managed sandbox bearer tokens, gateway signing keys, a persisted Docker Unix endpoint, and a digest-pinned supervisor.
 
 The service identity derives from the canonical gateway-state directory. Commands use the gateway name and endpoint in its manifest, independently of an externally selected OpenShell registration. Sandbox records without gateway fields can use that manifest; incomplete or conflicting bindings fail before OpenShell operations run.
 

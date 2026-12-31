@@ -34,8 +34,11 @@ import (
 var compatibilityJSON []byte
 
 const (
-	Version                          = "v0.1.4"
-	SupervisorImage                  = "ghcr.io/nvidia/openshell/supervisor@sha256:aa681d8264af6ee860e38349ed3c76609a51778eb6d0f02743df03787b80a290"
+	Version         = "v0.1.12"
+	SupervisorImage = "quay.io/ai-openshell/supervisor@sha256:3750e2cb0dfda4b7985cec1e3975520174483b42561517a6971d838c1f47916f"
+	// DockerDriverBinary is launched by the gateway from its configured driver_dir.
+	DockerDriverBinary               = "openshell-driver-docker"
+	releaseDownloadPrefix            = "https://github.com/ai-openshell/openshell/releases/download/" + Version + "/"
 	defaultBinaryVersionProbeTimeout = 10 * time.Second
 	linuxAMD64Platform               = "linux-amd64"
 	linuxARM64Platform               = "linux-arm64"
@@ -55,6 +58,7 @@ type manifest struct {
 	SupervisorImage     string           `json:"supervisor_image"`
 	Assets              map[string]Asset `json:"assets"`
 	GatewayAssets       map[string]Asset `json:"gateway_assets"`
+	DriverAssets        map[string]Asset `json:"driver_assets"`
 	SandboxAssets       map[string]Asset `json:"sandbox_assets"`
 }
 
@@ -67,6 +71,7 @@ type Compatibility struct {
 	GatewayChecksumsURL string           `json:"gateway_checksums_url,omitempty"`
 	SandboxChecksumsURL string           `json:"sandbox_checksums_url,omitempty"`
 	GatewayAssets       map[string]Asset `json:"gateway_assets,omitempty"`
+	DriverAssets        map[string]Asset `json:"driver_assets,omitempty"`
 	SandboxAssets       map[string]Asset `json:"sandbox_assets,omitempty"`
 	HostAlias           string           `json:"host_alias,omitempty"`
 	PolicyReadMode      string           `json:"policy_read_mode,omitempty"`
@@ -232,6 +237,21 @@ func (r *Runtime) EnsureGatewayBinary(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return r.ensureComponent(ctx, asset, r.compat.GatewayChecksumsURL, cacheDir, "openshell-gateway", "NEMOCLAW_OPENSHELL_GATEWAY_BIN", true)
+}
+
+// EnsureDockerDriverBinary resolves the host compute-driver executable the
+// gateway launches. It lives alone in its directory because the gateway
+// searches driver_dir for every driver it may start.
+func (r *Runtime) EnsureDockerDriverBinary(ctx context.Context) (string, error) {
+	asset, ok := r.compat.DriverAssets[runtime.GOOS+"-"+runtime.GOARCH]
+	if !ok {
+		return "", fmt.Errorf("OpenShell Docker driver %s is unsupported on %s-%s", Version, runtime.GOOS, runtime.GOARCH)
+	}
+	cacheDir, err := config.EnsureDir(filepath.Join(config.OpenShellRootDir(), Version, "drivers", asset.Platform))
+	if err != nil {
+		return "", err
+	}
+	return r.ensureComponent(ctx, asset, r.compat.ChecksumsURL, cacheDir, DockerDriverBinary, "", true)
 }
 
 // EnsureSandboxBinary downloads the Linux supervisor matching the Docker
@@ -679,7 +699,12 @@ func loadCompatibility() (Compatibility, error) {
 		return Compatibility{}, errors.New("decode OpenShell release manifest: trailing data")
 	}
 	if data.SchemaVersion != 1 || data.OpenShellVersion != Version || data.HostAlias != "host.openshell.internal" || data.PolicyReadMode != "base" {
-		return Compatibility{}, errors.New("invalid embedded OpenShell v0.1.4 release manifest")
+		return Compatibility{}, fmt.Errorf("invalid embedded OpenShell %s release manifest", Version)
+	}
+	for _, url := range []string{data.ChecksumsURL, data.GatewayChecksumsURL, data.SandboxChecksumsURL} {
+		if !strings.HasPrefix(url, releaseDownloadPrefix) {
+			return Compatibility{}, fmt.Errorf("OpenShell checksum manifest %q is outside the %s release", url, Version)
+		}
 	}
 	if !strings.Contains(data.SupervisorImage, "@sha256:") {
 		return Compatibility{}, errors.New("OpenShell supervisor image must be digest-pinned")
@@ -690,6 +715,9 @@ func loadCompatibility() (Compatibility, error) {
 	if err := validateAssetSet(data.GatewayAssets, []string{"darwin-arm64", linuxAMD64Platform, linuxARM64Platform}); err != nil {
 		return Compatibility{}, fmt.Errorf("gateway assets: %w", err)
 	}
+	if err := validateAssetSet(data.DriverAssets, []string{"darwin-arm64", linuxAMD64Platform, linuxARM64Platform}); err != nil {
+		return Compatibility{}, fmt.Errorf("driver assets: %w", err)
+	}
 	if err := validateAssetSet(data.SandboxAssets, []string{linuxAMD64Platform, linuxARM64Platform}); err != nil {
 		return Compatibility{}, fmt.Errorf("sandbox assets: %w", err)
 	}
@@ -697,7 +725,7 @@ func loadCompatibility() (Compatibility, error) {
 		NOCAVersion: buildinfo.Version, OpenShellVersion: data.OpenShellVersion,
 		ChecksumsURL: data.ChecksumsURL, SandboxPackage: data.SandboxPackage, Assets: data.Assets,
 		GatewayChecksumsURL: data.GatewayChecksumsURL, SandboxChecksumsURL: data.SandboxChecksumsURL,
-		GatewayAssets: data.GatewayAssets, SandboxAssets: data.SandboxAssets,
+		GatewayAssets: data.GatewayAssets, DriverAssets: data.DriverAssets, SandboxAssets: data.SandboxAssets,
 		HostAlias:      data.HostAlias,
 		PolicyReadMode: data.PolicyReadMode, SupervisorImage: data.SupervisorImage,
 	}, nil
@@ -709,7 +737,7 @@ func validateAssetSet(assets map[string]Asset, platforms []string) error {
 	}
 	for _, platform := range platforms {
 		asset, ok := assets[platform]
-		if !ok || asset.Platform != platform || asset.Filename == "" || !strings.HasPrefix(asset.URL, "https://github.com/NVIDIA/OpenShell/releases/download/v0.1.4/") {
+		if !ok || asset.Platform != platform || asset.Filename == "" || asset.URL != releaseDownloadPrefix+asset.Filename {
 			return fmt.Errorf("invalid asset for %s", platform)
 		}
 	}
@@ -948,7 +976,7 @@ func (r *Runtime) createSandboxUntilReady(ctx context.Context, binary, id, packa
 }
 
 // isSandboxReady is retained as a read-only verifier for callers and tests. It
-// is not used to race or terminate `sandbox create`; v0.1.4 waits for Ready.
+// is not used to race or terminate `sandbox create`; OpenShell waits for Ready.
 func (r *Runtime) isSandboxReady(ctx context.Context, binary, id string) (bool, error) {
 	result, err := r.runCommandWithIO(ctx, binary, io.Discard, io.Discard, "sandbox", "get", id, outputFlag, "json")
 	if err != nil {

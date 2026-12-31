@@ -11,6 +11,8 @@ IFS=$'\n\t'
 REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 NOCA_DIR="${HOME}/.noca"
 MANIFEST="${NOCA_DIR}/openshell/gateway/manifest.yaml"
+OPENSHELL_VERSION="v0.1.12"
+OPENSHELL_CACHE="${NOCA_DIR}/openshell/${OPENSHELL_VERSION}"
 SANDBOX_REGISTRY="${NOCA_DIR}/sandboxes.yaml"
 INSTALLATION_ID="${NOCA_DIR}/installation-id"
 INSTALLATION_LOCK="${NOCA_DIR}/.installation-id.lock"
@@ -222,8 +224,8 @@ fi
 STATE_BACKED_UP=1
 
 PRE_OS_BIN=""
-if [[ -d "${NOCA_DIR}/openshell/v0.1.4" ]]; then
-    PRE_OS_BIN="$(find "${NOCA_DIR}/openshell/v0.1.4" -name openshell -perm -111 -print 2>/dev/null | sed -n '1p')"
+if [[ -d "${OPENSHELL_CACHE}" ]]; then
+    PRE_OS_BIN="$(find "${OPENSHELL_CACHE}" -name openshell -perm -111 -print 2>/dev/null | sed -n '1p')"
 fi
 [[ -n "${PRE_OS_BIN}" ]] || PRE_OS_BIN="$(command -v openshell || true)"
 if [[ -n "${PRE_OS_BIN}" && -x "${PRE_OS_BIN}" ]]; then
@@ -255,17 +257,18 @@ E2E_OWNS_GATEWAY=1
 "${CLI}" --output json gateway start >"${TMP_ROOT}/gateway-start.json"
 GW="$(jq -r '.gateway' "${TMP_ROOT}/gateway-start.json")"
 EP="$(jq -r '.server' "${TMP_ROOT}/gateway-start.json")"
-jq -e --arg gw "${GW}" --arg ep "${EP}" '
+jq -e --arg gw "${GW}" --arg ep "${EP}" --arg version "${OPENSHELL_VERSION#v}" '
     .gateway == $gw and .server == $ep and .status == "connected" and
     .ownership == "owned" and .lifecycle == "running" and
-    ((.version | ltrimstr("v")) == "0.1.4")
+    ((.version | ltrimstr("v")) == $version)
 ' "${TMP_ROOT}/gateway-start.json" >/dev/null || die "gateway start contract failed"
 [[ "${GW}" == noca-* ]] || die "unexpected gateway name: ${GW}"
 [[ "$(manifest_value ownership)" == "owned" ]] || die "manifest ownership is not owned"
 [[ "$(manifest_value name)" == "${GW}" ]] || die "manifest name mismatch"
 [[ "$(manifest_value endpoint)" == "${EP}" ]] || die "manifest endpoint mismatch"
 OS_BIN="$(manifest_value cli_path)"
-"${OS_BIN}" --version | grep -Eq '(^|[[:space:]])v?0\.1\.4$' || die "wrong OpenShell version"
+OPENSHELL_VERSION_NUMBER="${OPENSHELL_VERSION#v}"
+"${OS_BIN}" --version | grep -Eq "(^|[[:space:]])v?${OPENSHELL_VERSION_NUMBER//./\\.}\$" || die "wrong OpenShell version"
 assert_manifest_binary_hash
 
 log "Verify idempotent start and stop/restart"
@@ -371,7 +374,7 @@ fi
 log "Create a deterministic temporary router configuration"
 mkdir -p "${NOCA_DIR}"
 cat >"${ROUTER_CONFIG}" <<EOF_ROUTER
-listen: ":${ROUTER_PORT}"
+listen: "127.0.0.1:${ROUTER_PORT}"
 public_url: "http://host.openshell.internal:${ROUTER_PORT}/v1"
 routes: {}
 providers: {}
@@ -396,7 +399,7 @@ for ((attempt = 1; attempt <= 30; attempt++)); do
     fi
     sleep 0.5
 done
-jq -e --arg listen ":${ROUTER_PORT}" '.healthy == true and .listen == $listen and .routes == 1 and .providers == 1' \
+jq -e --arg listen "127.0.0.1:${ROUTER_PORT}" '.healthy == true and .listen == $listen and .routes == 1 and .providers == 1' \
     "${TMP_ROOT}/router-status.json" >/dev/null || die "router did not become healthy"
 curl -fsS "http://127.0.0.1:${ROUTER_PORT}/health" >"${TMP_ROOT}/router-health.json"
 jq -e '.routes == 1' "${TMP_ROOT}/router-health.json" >/dev/null || die "router health failed"
@@ -436,7 +439,7 @@ GATEWAY_DESTROYED=1
 
 [[ ! -e "${MANIFEST}" ]] || die "manifest remains after destroy"
 [[ ! -d "${NOCA_DIR}/openshell/gateway" ]] || die "gateway state remains after destroy"
-[[ -d "${NOCA_DIR}/openshell/v0.1.4" ]] || die "pinned cache was not retained"
+[[ -d "${OPENSHELL_CACHE}" ]] || die "pinned cache was not retained"
 if [[ -s "${SANDBOX_REGISTRY}" ]] && grep -Eq '^[[:space:]]*-[[:space:]]+id:' "${SANDBOX_REGISTRY}"; then
     die "sandbox registry was not cleared"
 fi

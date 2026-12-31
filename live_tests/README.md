@@ -19,7 +19,7 @@ test account; credentials load from the root `.env` or `providers/.env`.
 
 - building and optionally testing the current checkout;
 - creation, idempotent start, status, info, stop, and restart of the single managed gateway;
-- the pinned OpenShell `v0.1.4` version and manifest-recorded CLI hash;
+- the pinned OpenShell `v0.1.12` version and manifest-recorded CLI hash;
 - rejection of an external name by `noca gateway select`;
 - manifest scoping while an unreachable decoy registration is active and hostile `OPENSHELL_GATEWAY`, `OPENSHELL_GATEWAY_ENDPOINT`, and `OPENSHELL_WORKSPACE` values are set;
 - sandbox creation with structured identity readback and both installation ownership labels;
@@ -126,7 +126,7 @@ An exit trap stops the test router, destroys the gateway and its sandboxes, remo
 
 The following caches intentionally remain:
 
-- `~/.noca/openshell/v0.1.4/`, because gateway destroy promises to retain the pinned binary cache;
+- `~/.noca/openshell/v0.1.12/`, because gateway destroy promises to retain the pinned binary cache;
 - pulled Docker image layers;
 - extracted sandbox package caches.
 

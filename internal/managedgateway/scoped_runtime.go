@@ -168,13 +168,28 @@ func parseCommandScope(args []string) (commandScope, []string, error) {
 	return scope, remaining, nil
 }
 
+// canonicalScopeFlag maps OpenShell's short and alias spellings of the global
+// scope flags to their long names.
+func canonicalScopeFlag(flag string) string {
+	switch flag {
+	case "-g", "--gw":
+		return "--gateway"
+	case "--ws":
+		return "--workspace"
+	default:
+		return flag
+	}
+}
+
 func isScopeFlag(value string) bool {
 	flag, _, _ := strings.Cut(value, "=")
+	flag = canonicalScopeFlag(flag)
 	return flag == "--gateway" || flag == "--gateway-endpoint" || flag == "--workspace"
 }
 
 func scopeFlagValue(args []string, index int) (string, string, bool, error) {
 	flag, inlineValue, inline := strings.Cut(args[index], "=")
+	flag = canonicalScopeFlag(flag)
 	if inline {
 		value := strings.TrimSpace(inlineValue)
 		if value == "" {
@@ -247,6 +262,10 @@ func (r *BoundRuntime) EnsureBinary(ctx context.Context) (string, error) {
 
 func (r *BoundRuntime) EnsureGatewayBinary(ctx context.Context) (string, error) {
 	return r.base.EnsureGatewayBinary(ctx)
+}
+
+func (r *BoundRuntime) EnsureDockerDriverBinary(ctx context.Context) (string, error) {
+	return r.base.EnsureDockerDriverBinary(ctx)
 }
 
 func (r *BoundRuntime) EnsureSandboxBinary(ctx context.Context, architecture string) (string, error) {

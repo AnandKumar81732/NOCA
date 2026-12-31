@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -36,12 +37,16 @@ type fakeStateInspector struct {
 type fakeManagedRuntime struct {
 	cli        string
 	gateway    string
+	driver     string
 	supervisor string
 }
 
 func (f fakeManagedRuntime) EnsureBinary(context.Context) (string, error) { return f.cli, nil }
 func (f fakeManagedRuntime) EnsureGatewayBinary(context.Context) (string, error) {
 	return f.gateway, nil
+}
+func (f fakeManagedRuntime) EnsureDockerDriverBinary(context.Context) (string, error) {
+	return f.driver, nil
 }
 func (f fakeManagedRuntime) EnsureSandboxBinary(context.Context, string) (string, error) {
 	return f.supervisor, nil
@@ -280,6 +285,7 @@ func testOwnedManifest(t *testing.T, goos string) Manifest {
 	}
 	cli := filepath.Join(root, "bin", "openshell")
 	gateway := filepath.Join(root, "bin", "openshell-gateway")
+	driver := filepath.Join(root, "drivers", "openshell-driver-docker")
 	supervisor := filepath.Join(root, "bin", "openshell-sandbox")
 	configPath := filepath.Join(root, "gateway.toml")
 	envPath := filepath.Join(root, "gateway.env")
@@ -295,6 +301,8 @@ func testOwnedManifest(t *testing.T, goos string) Manifest {
 		CLIHash:            write(cli, "cli"),
 		GatewayBinary:      gateway,
 		GatewayBinaryHash:  write(gateway, "gateway"),
+		DriverBinary:       driver,
+		DriverBinaryHash:   write(driver, "driver"),
 		SupervisorBinary:   supervisor,
 		SupervisorHash:     write(supervisor, "supervisor"),
 		SupervisorImage:    SupervisorImage,
@@ -454,7 +462,7 @@ func TestNewOwnedPersistsProvisioningManifestBeforeCredentialGeneration(t *testi
 		}
 		return path
 	}
-	runtime := fakeManagedRuntime{cli: writeBinary("openshell"), gateway: writeBinary("openshell-gateway"), supervisor: writeBinary("openshell-sandbox")}
+	runtime := fakeManagedRuntime{cli: writeBinary("openshell"), gateway: writeBinary("openshell-gateway"), driver: writeBinary("openshell-driver-docker"), supervisor: writeBinary("openshell-sandbox")}
 	wantErr := errors.New("simulated credential interruption")
 	manager := Manager{
 		GOOS: "darwin",
@@ -534,6 +542,7 @@ func artifactInterruptionRuntime(t *testing.T, home string) fakeManagedRuntime {
 	return fakeManagedRuntime{
 		cli:        writeGatewayTestBinary(t, binDir, "openshell"),
 		gateway:    writeGatewayTestBinary(t, binDir, "openshell-gateway"),
+		driver:     writeGatewayTestBinary(t, binDir, "openshell-driver-docker"),
 		supervisor: writeGatewayTestBinary(t, binDir, "openshell-sandbox"),
 	}
 }
@@ -783,9 +792,15 @@ func TestManifestSchemaOneStillRejectsOldOpenShellVersion(t *testing.T) {
 	if !strings.Contains(renderTOML(manifest), "[openshell]\nversion = 2\n") {
 		t.Fatal("OpenShell TOML must retain its independent schema 2")
 	}
-	manifest.OpenShellVersion = "v0.0.106"
-	if err := manifest.Validate(); err == nil || !strings.Contains(err.Error(), "must use "+openshell.Version) {
-		t.Fatalf("old OpenShell version accepted under manifest schema 1: %v", err)
+	manifest.OpenShellVersion = "v0.1.4"
+	err = manifest.Validate()
+	if err == nil {
+		t.Fatal("old OpenShell version accepted under manifest schema 1")
+	}
+	for _, want := range []string{`"noca-test"`, "OpenShell v0.1.4", "requires OpenShell " + openshell.Version, "`noca gateway destroy --yes` with the NOCA release that created it", "No gateway state was changed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("old OpenShell version error = %q, want %q", err, want)
+		}
 	}
 }
 
@@ -1604,11 +1619,12 @@ func TestStartRefusesProvisioningRendererDrift(t *testing.T) {
 	}
 }
 
-func TestRenderTOMLUsesAuthenticatedV014Contract(t *testing.T) {
+func TestRenderTOMLUsesAuthenticatedGatewayContract(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "gateway")
-	v := Manifest{Name: "noca-test", Port: 8080, TLSDir: filepath.Join(root, "tls"), JWTDir: filepath.Join(root, "tls", "jwt"), SupervisorBinary: filepath.Join(root, "openshell-sandbox"), SupervisorImage: SupervisorImage}
+	driverDir := filepath.Join(root, "drivers", "darwin-arm64")
+	v := Manifest{Name: "noca-test", Port: 8080, TLSDir: filepath.Join(root, "tls"), JWTDir: filepath.Join(root, "tls", "jwt"), DriverBinary: filepath.Join(driverDir, "openshell-driver-docker"), SupervisorBinary: filepath.Join(root, "openshell-sandbox"), SupervisorImage: SupervisorImage}
 	got := renderTOML(v)
-	for _, want := range []string{"disable_tls = false", "version = 2", `compute_driver = "docker"`, "allow_unauthenticated_users = false", `image_pull_policy = "if_not_present"`, `grpc_endpoint = "https://127.0.0.1:8080"`, SupervisorImage} {
+	for _, want := range []string{"disable_tls = false", "version = 2", `compute_driver = "docker"`, "driver_dir = " + strconv.Quote(driverDir), "allow_unauthenticated_users = false", `image_pull_policy = "if_not_present"`, `grpc_endpoint = "https://127.0.0.1:8080"`, SupervisorImage} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("gateway TOML missing %q:\n%s", want, got)
 		}
@@ -1634,6 +1650,36 @@ func TestRenderEnvAllowsAuthenticatedSandboxCallbacks(t *testing.T) {
 	}
 	if !strings.Contains(got, "OPENSHELL_REPLICA_ID=\"noca-test\"\n") {
 		t.Fatal("gateway replica identity must remain stable across process restarts")
+	}
+}
+
+func TestServiceDefinitionsDisableGatewayConfigDropIns(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := config.OpenShellGatewayDir()
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	v := Manifest{Name: "noca-test", GatewayBinary: filepath.Join(root, "openshell-gateway"), DockerHost: "unix:///var/run/docker.sock", ConfigPath: filepath.Join(root, "gateway.toml"), Port: 8080, DataDir: filepath.Join(root, "data")}
+	env, err := renderEnv(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(env, "OPENSHELL_GATEWAY_CONFIG_DIR=\"\"\n") {
+		t.Fatalf("gateway.env must disable gateway.d drop-ins:\n%s", env)
+	}
+	_, unit, err := (&Manager{GOOS: "linux"}).renderServiceDefinition(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unit), "Environment=\"OPENSHELL_GATEWAY_CONFIG_DIR=\"\n") {
+		t.Fatalf("systemd unit must disable gateway.d drop-ins:\n%s", unit)
+	}
+	plist, err := renderLaunchdService(v, "com.nvidia.noca.openshell.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(plist), "<key>OPENSHELL_GATEWAY_CONFIG_DIR</key><string></string>") {
+		t.Fatalf("launchd plist must disable gateway.d drop-ins:\n%s", plist)
 	}
 }
 
@@ -1749,7 +1795,7 @@ func TestManifestRejectsUnknownFieldsAndEscapingOwnedPaths(t *testing.T) {
 		t.Fatalf("Load() error = %v, want unknown-field rejection", err)
 	}
 	now := time.Now().UTC()
-	v := Manifest{SchemaVersion: SchemaVersion, Ownership: OwnershipOwned, Lifecycle: LifecycleRunning, OpenShellVersion: openshell.Version, Name: "noca-test", Endpoint: "https://127.0.0.1:8080", Port: 8080, CLIPath: "/tmp/openshell", CLIHash: strings.Repeat("a", 64), GatewayBinary: "/tmp/gateway", GatewayBinaryHash: strings.Repeat("b", 64), SupervisorBinary: filepath.Join(root, "openshell-sandbox"), SupervisorHash: strings.Repeat("e", 64), SupervisorImage: SupervisorImage, DockerHost: "unix:///var/run/docker.sock", DockerArchitecture: "amd64", ServiceManager: "launchd", ServiceIdentity: "com.nvidia.noca.openshell.test", ServiceFile: filepath.Join(root, "service", "gateway.plist"), ConfigPath: "/tmp/escape.toml", ConfigHash: strings.Repeat("c", 64), EnvPath: filepath.Join(root, "gateway.env"), EnvHash: strings.Repeat("d", 64), DataDir: filepath.Join(root, "data"), TLSDir: filepath.Join(root, "tls"), JWTDir: filepath.Join(root, "jwt"), CreatedAt: now, UpdatedAt: now}
+	v := Manifest{SchemaVersion: SchemaVersion, Ownership: OwnershipOwned, Lifecycle: LifecycleRunning, OpenShellVersion: openshell.Version, Name: "noca-test", Endpoint: "https://127.0.0.1:8080", Port: 8080, CLIPath: "/tmp/openshell", CLIHash: strings.Repeat("a", 64), GatewayBinary: "/tmp/gateway", GatewayBinaryHash: strings.Repeat("b", 64), DriverBinary: "/tmp/openshell-driver-docker", DriverBinaryHash: strings.Repeat("f", 64), SupervisorBinary: filepath.Join(root, "openshell-sandbox"), SupervisorHash: strings.Repeat("e", 64), SupervisorImage: SupervisorImage, DockerHost: "unix:///var/run/docker.sock", DockerArchitecture: "amd64", ServiceManager: "launchd", ServiceIdentity: "com.nvidia.noca.openshell.test", ServiceFile: filepath.Join(root, "service", "gateway.plist"), ConfigPath: "/tmp/escape.toml", ConfigHash: strings.Repeat("c", 64), EnvPath: filepath.Join(root, "gateway.env"), EnvHash: strings.Repeat("d", 64), DataDir: filepath.Join(root, "data"), TLSDir: filepath.Join(root, "tls"), JWTDir: filepath.Join(root, "jwt"), CreatedAt: now, UpdatedAt: now}
 	if err := v.ValidateCompatible(); err == nil || !strings.Contains(err.Error(), "escapes") {
 		t.Fatalf("Validate() error = %v, want containment failure", err)
 	}
@@ -1785,6 +1831,26 @@ func TestManifestRejectsIdentityDatabaseAndServiceHashDrift(t *testing.T) {
 	}
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "recorded gateway file hash changed") {
 		t.Fatalf("service definition drift error = %v", err)
+	}
+}
+
+func TestManifestRequiresHashedDockerDriver(t *testing.T) {
+	manifest := testOwnedManifest(t, "darwin")
+
+	missing := manifest
+	missing.DriverBinary = ""
+	if err := missing.Validate(); err == nil || !strings.Contains(err.Error(), "incomplete NOCA-owned gateway manifest") {
+		t.Fatalf("missing driver error = %v", err)
+	}
+
+	if err := Save(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest.DriverBinary, []byte("replaced driver"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "recorded gateway file hash changed") {
+		t.Fatalf("driver drift error = %v", err)
 	}
 }
 
@@ -1884,7 +1950,7 @@ func TestConfigurationPreflightFailureDoesNotLaunchGateway(t *testing.T) {
 	manager := Manager{GOOS: "darwin", UID: 501, ServiceController: inspector, ProcessInspector: inspector,
 		ensureCredentials: func(context.Context, Manifest) error { return nil },
 		RunCommand: func(_ context.Context, name string, args, _ []string) ([]byte, error) {
-			if name != manifest.GatewayBinary || !reflect.DeepEqual(args, []string{"config", "preflight", "--path", manifest.ConfigPath}) {
+			if name != manifest.GatewayBinary || !reflect.DeepEqual(args, []string{"config", "preflight", "--path", manifest.ConfigPath, "--config-dir", ""}) {
 				t.Fatalf("unexpected mutation: %s %v", name, args)
 			}
 			return nil, want

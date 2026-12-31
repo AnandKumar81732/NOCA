@@ -98,10 +98,12 @@ The principal state is:
 ├── sandboxes.yaml
 └── openshell/
     ├── .mutation.lock
-    ├── v0.1.4/
+    ├── v0.1.12/
     │   ├── <host-platform>/
     │   │   ├── openshell
     │   │   └── openshell-gateway
+    │   ├── drivers/<host-platform>/
+    │   │   └── openshell-driver-docker
     │   └── supervisor/<linux-docker-platform>/
     │       └── openshell-sandbox
     └── gateway/
@@ -131,7 +133,7 @@ The current NOCA manifest schema is version 1, independent of OpenShell’s gate
 - trailing YAML documents or data are rejected;
 - ownership must be exactly `owned`;
 - lifecycle must be `provisioning`, `running`, or `stopped`;
-- OpenShell must be exactly `v0.1.4`;
+- OpenShell must be exactly `v0.1.12`;
 - the endpoint must be HTTPS on `127.0.0.1`, with a port matching the recorded numeric port;
 - binary, TLS, JWT, config, environment, data, database, and service paths must satisfy the expected absolute-path rules;
 - all gateway-owned paths must remain within the canonical managed gateway directory, including after symlink resolution;
@@ -143,9 +145,19 @@ The current NOCA manifest schema is version 1, independent of OpenShell’s gate
 - the service filename must match that identity;
 - creation and update timestamps must exist.
 
-After structural validation, the CLI re-hashes the recorded OpenShell CLI, gateway executable, sandbox supervisor, gateway config, environment file, and service definition. Missing files or hash drift reject the manifest before the requested operation proceeds.
+After structural validation, the CLI re-hashes the recorded OpenShell CLI, gateway executable, Docker driver, sandbox supervisor, gateway config, environment file, and service definition. Missing files or hash drift reject the manifest before the requested operation proceeds.
 
 Gateway operations require the supported manifest schema and the exact managed service identity. Incompatible manifests and unowned services are rejected. VM registrations and router credentials have separate storage and lifecycles.
+
+### Upgrading from an older OpenShell pin
+
+A gateway provisioned for another OpenShell release is not migrated. Every command that loads its manifest fails without changing state and names both versions:
+
+```text
+managed gateway "noca-..." was provisioned for OpenShell v0.1.4, but this NOCA requires OpenShell v0.1.12; run `noca gateway destroy --yes` with the NOCA release that created it, then run `noca gateway start` with this release. No gateway state was changed
+```
+
+Gateway destroy deletes every sandbox the gateway hosts. Before upgrading NOCA, run `noca gateway destroy --yes` with the release that created the gateway (NOCA v0.0.2 or earlier for OpenShell v0.1.4). Then run `noca gateway start` with the new release to provision a fresh gateway and recreate the sandboxes. The old binary cache, for example `~/.noca/openshell/v0.1.4/`, is retained and can be deleted manually.
 
 ## Concurrency control
 
@@ -155,17 +167,18 @@ Status and info are observations and do not take the mutation lock. The current 
 
 ## Phase 0: prerequisites and binary resolution
 
-On the first `noca gateway start`, NOCA resolves three OpenShell `v0.1.4` components:
+On the first `noca gateway start`, NOCA resolves four OpenShell `v0.1.12` components:
 
 1. the host `openshell` CLI;
 2. the host `openshell-gateway` service executable;
-3. the Linux `openshell-sandbox` supervisor matching the Docker daemon architecture, which can differ from the host architecture on macOS.
+3. the host `openshell-driver-docker` compute driver, which the gateway launches from the managed `driver_dir`;
+4. the Linux `openshell-sandbox` supervisor matching the Docker daemon architecture, which can differ from the host architecture on macOS.
 
-The embedded compatibility manifest is itself validated. It must describe exactly the supported release, expected host alias, digest-pinned supervisor image, and the compiled platform asset set. Release URLs are restricted to the NVIDIA/OpenShell `v0.1.4` GitHub release.
+The embedded compatibility manifest is itself validated. It must describe exactly the supported release, expected host alias, digest-pinned supervisor image, and the compiled platform asset set. Release and checksum URLs are restricted to the ai-openshell/openshell `v0.1.12` GitHub release.
 
 For the CLI, NOCA first searches for a compatible external executable, including the explicit override, common per-user locations, `PATH`, and common system locations. A candidate is accepted only if it is executable and reports exactly the pinned version. NOCA installs an atomic symlink in its cache and never modifies the external target.
 
-The gateway executable has a corresponding absolute-path override. The supervisor override is used only when the host can execute the Docker-architecture binary directly. Otherwise, missing components are downloaded from the fixed release, the release checksum manifest is downloaded, the archive SHA-256 is checked, the named executable is safely extracted, and its version or cached content hash is verified as appropriate.
+The gateway executable has a corresponding absolute-path override. The Docker driver has no override; it is always resolved from the versioned cache. The supervisor override is used only when the host can execute the Docker-architecture binary directly. Otherwise, missing components are downloaded from the fixed release, the release checksum manifest is downloaded, the archive SHA-256 is checked, the named executable is safely extracted, and its version or cached content hash is verified as appropriate.
 
 The resolved absolute paths and their actual file hashes are copied into the gateway manifest. This means a later replacement of an external binary behind a cache link is detected as manifest hash drift.
 
@@ -208,7 +221,8 @@ The generated schema-2 configuration selects the Docker compute driver and enabl
 - gateway-scoped `guest_tls_ca`, without distributing user client certificates or keys to sandboxes;
 - Docker `sandbox_label`, the selected Unix socket, and `image_pull_policy = "if_not_present"`;
 - the numeric supervisor callback endpoint discovered through Docker on macOS, or loopback on native Linux;
-- the pinned v0.1.4 supervisor image and matching sandbox runtime override;
+- the managed Docker driver directory (`driver_dir`);
+- the pinned v0.1.12 supervisor image and matching sandbox runtime override;
 - a credential-store encryption-key path within managed state.
 
 JWT `ttl_secs` is omitted. OpenShell owns sandbox bearer-token bootstrap and renewal. NOCA runs gateway configuration preflight before service startup.
@@ -220,13 +234,14 @@ Every supervised form receives the same identity-bearing environment:
 ```text
 DOCKER_HOST=<recorded absolute unix socket>
 OPENSHELL_GATEWAY_CONFIG=<managed gateway.toml>
+OPENSHELL_GATEWAY_CONFIG_DIR=
 OPENSHELL_BIND_ADDRESS=0.0.0.0
 OPENSHELL_SERVER_PORT=<recorded port>
 OPENSHELL_DB_URL=sqlite:<canonical managed openshell.db>
 OPENSHELL_REPLICA_ID=<stable managed gateway name>
 ```
 
-Persisting `DOCKER_HOST` in the service definition is significant: restart through launchd or systemd does not depend on the shell that originally ran `noca gateway start`.
+Persisting `DOCKER_HOST` in the service definition is significant: restart through launchd or systemd does not depend on the shell that originally ran `noca gateway start`. The empty `OPENSHELL_GATEWAY_CONFIG_DIR` disables OpenShell's `gateway.d/*.toml` drop-in merge, so the hash-verified `gateway.toml` is the complete configuration. Configuration preflight passes `--config-dir ""` for the same reason.
 
 ### Credentials
 
@@ -250,7 +265,7 @@ Before every start, the manager calls `Prepare`. This proves exclusive ownership
 The source plist lives inside the managed root. A symlink is installed in `~/Library/LaunchAgents/`; NOCA refuses to replace a non-symlink or a link whose target is outside its managed root. The plist:
 
 - runs the exact gateway executable;
-- embeds the five recorded environment values;
+- embeds the service environment above;
 - enables `RunAtLoad` and `KeepAlive`;
 - directs stdout and stderr to `gateway/logs/gateway.log`.
 
@@ -282,7 +297,7 @@ NOCA lists OpenShell registrations in JSON and reconciles only the manifest name
 
 Unrelated registrations are neither adopted nor deleted. First start does select the managed registration because OpenShell registration is part of initial setup. Later NOCA operations still do not rely on that active selection.
 
-Readiness is polled every 500 milliseconds for at most 45 seconds by invoking OpenShell with explicit `--gateway <manifest-name> --gateway-endpoint <manifest-endpoint>`. Start succeeds only when status is `connected`, authentication is `authenticated`, and the reported version normalizes to exactly `0.1.4`. The top-level command then saves lifecycle `running` again and renders its success contract.
+Readiness is polled every 500 milliseconds for at most 45 seconds by invoking OpenShell with explicit `--gateway <manifest-name> --gateway-endpoint <manifest-endpoint>`. Start succeeds only when status is `connected`, authentication is `authenticated`, and the reported version normalizes to exactly `0.1.12`. The top-level command then saves lifecycle `running` again and renders its success contract.
 
 JSON start output has this shape:
 
@@ -291,7 +306,7 @@ JSON start output has this shape:
   "gateway": "noca-...",
   "server": "https://127.0.0.1:...",
   "status": "connected",
-  "version": "v0.1.4",
+  "version": "v0.1.12",
   "ownership": "owned",
   "lifecycle": "running"
 }
@@ -412,7 +427,7 @@ The JSON stop contract reports the same gateway/server/ownership with `status` a
 3. validates the existing credential set;
 4. starts the exact recorded service or verified fallback;
 5. repairs/selects the exact registration;
-6. waits for the same endpoint to report connected at `v0.1.4`;
+6. waits for the same endpoint to report connected at `v0.1.12`;
 7. saves lifecycle `running`.
 
 The persistence gate must verify the same sandbox object and saved file after a graceful stop/start, then exercise exec and inference again. Gateway health may become available while supervisors are still reconnecting. Forced shutdown recovery is a separate gate: v0.1.4 can reject a supervisor session when a running workload was left behind by an interrupted stop sweep.
@@ -459,7 +474,7 @@ The successful JSON result is:
 {"gateway":"noca-...","destroyed":true}
 ```
 
-The fixed `~/.noca/openshell/v0.1.4/` cache is outside the removed gateway directory and is deliberately retained. Unrelated OpenShell registrations are not removed, and destroy does not deliberately change their stored definitions.
+The fixed `~/.noca/openshell/v0.1.12/` cache is outside the removed gateway directory and is deliberately retained. Unrelated OpenShell registrations are not removed, and destroy does not deliberately change their stored definitions.
 
 ## Failure boundaries and retry semantics
 
@@ -531,7 +546,7 @@ The test then performs and asserts the following full sequence:
 12. Fetches the live object directly through the explicit managed scope and verifies name, object ID, workspace, phase, and both ownership labels.
 13. Exercises record-scoped status/info, parser enable/disable, MCP synchronization, and task listing, checking the decoy remains active.
 14. Optionally writes a known sandbox log line and opens/quits the interactive managed log viewer under hostile environment scope.
-15. Replaces the router config temporarily with a free loopback port, one local provider, and one route alias.
+15. Replaces the router config temporarily with the fixed loopback listen address `127.0.0.1:8090`, one local provider, and one route alias.
 16. Starts the router through the scoped command, polls until healthy, verifies listen address/provider/route counts and the HTTP health endpoint, then repairs router policy and probes the fixed HTTP endpoint from the sandbox.
 17. Re-checks that the decoy is still active and the manifest-recorded CLI hash still matches.
 18. Creates a second sandbox, confirms two exist, individually destroys the second through its record scope, and confirms only the first remains.
@@ -539,7 +554,7 @@ The test then performs and asserts the following full sequence:
 20. Stops the gateway, re-selects the decoy, and destroys the stopped gateway with `--yes`.
 21. This implicitly proves destroy restarts a stopped gateway, deletes the remaining sandbox, clears the local sandbox registry, removes only the exact managed registration, and completes service teardown.
 22. Verifies the manifest and entire gateway state directory are absent.
-23. Verifies the `v0.1.4` binary cache remains.
+23. Verifies the `v0.1.12` binary cache remains.
 24. Verifies the unrelated decoy registration still exists.
 25. Removes the decoy, restores the previously active registration when possible, and reports success.
 
