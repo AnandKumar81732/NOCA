@@ -48,9 +48,9 @@ This document does not define:
 
 ## OpenShell gateway contract
 
-The public gateway surface is fixed to `start`, `status`, `info`, `select`, `stop`, and `destroy`. NOCA accepts exactly OpenShell `v0.1.4`.
+The public gateway surface is fixed to `start`, `status`, `info`, `select`, `stop`, and `destroy`. NOCA accepts exactly OpenShell `v0.1.12`. A manifest recorded for another OpenShell version fails every gateway and sandbox command without mutation; recovery is `gateway destroy --yes` with the NOCA release that created it, then `gateway start`.
 
-`gateway start` creates or restarts the managed schema-2 gateway. The CLI uses mTLS user RPC authorization; OpenShell owns sandbox bearer-token bootstrap and lifecycle. TLS remains enabled and unauthenticated protected RPCs are denied. The service uses file-backed Ed25519 JWT keys with upstream session defaults, a pinned supervisor image, and an explicit Docker Unix socket. On macOS the numeric supervisor callback address comes from Docker host-network DNS and is included in server certificate SANs; Linux uses loopback. Gateway configuration preflight must pass before service startup.
+`gateway start` creates or restarts the managed schema-2 gateway. The CLI uses mTLS user RPC authorization; OpenShell owns sandbox bearer-token bootstrap and lifecycle. TLS remains enabled and unauthenticated protected RPCs are denied. The service uses file-backed Ed25519 JWT keys with upstream session defaults, a pinned supervisor image, the cached `openshell-driver-docker` compute driver, and an explicit Docker Unix socket. Gateway `gateway.d` drop-in configuration is disabled. On macOS the numeric supervisor callback address comes from Docker host-network DNS and is included in server certificate SANs; Linux uses loopback. Gateway configuration preflight must pass before service startup.
 
 For a new gateway, `start` computes all deterministic artifact contents and hashes before atomically creating a `provisioning` manifest without replacement. It then creates or verifies each planned artifact. Rerunning `start` after interruption recreates missing artifacts, accepts exact hash matches, and refuses renderer or on-disk drift without overwriting it.
 
@@ -60,7 +60,7 @@ Gateway ownership is always `owned`; other manifest values are invalid. `select`
 
 Task commands, managed log reads, router policy repairs/probes, and VM unlink cleanup carry the exact manifest gateway and endpoint. Sandbox-specific calls carry the record's workspace, defaulting explicitly to `default`. Incomplete or mismatched bindings fail before runtime resolution. Router startup is independent of gateway availability and never creates OpenShell providers or inference routes. The generated sandbox policy authorizes the fixed HTTP endpoint `http://host.openshell.internal:8090/v1`; port overrides and conflicting advertised URLs are rejected. `router probe` repairs only the owned router policy block before probing. Inventory uses `--page-size`/`--page-token`; asynchronous accepted deletions are reconciled before removing state.
 
-OpenShell release archives and their separate official checksum manifests use fixed `v0.1.4` URLs. Exact external binaries are linked into the NOCA cache after a version probe; their targets are never overwritten or removed.
+OpenShell release archives and their separate official checksum manifests use fixed ai-openshell/openshell `v0.1.12` URLs. Exact external binaries are linked into the NOCA cache after a version probe; their targets are never overwritten or removed.
 | **Linked VM** | A VM record associated with a sandbox through `noca sandbox link <sandbox> <vm>`. Its IP is written into `/app/config/config.toml` inside the sandbox as `[services].base_host`. |
 | **Parser-enabled sandbox** | A sandbox whose local record has `parser_enabled: true` and whose in-sandbox `/app/config/config.toml` has `[parser].enabled = true`. |
 | **Harness task** | A persisted task managed by the native agent module or Codex entrypoint inside the sandbox. |
@@ -136,7 +136,7 @@ noca task start <target> --task-id <id> [--query "..."]
 
 Behavior:
 
-1. Resolves the fixed OpenShell `v0.1.4` runtime bound to the managed gateway manifest and the sandbox workspace.
+1. Resolves the fixed OpenShell `v0.1.12` runtime bound to the managed gateway manifest and the sandbox workspace.
 2. Verifies the target sandbox is linked to a VM.
 3. Rejects conflicting active tasks reported by the harness.
 4. Native/Codex launches use their runtime entrypoint with `--config`, `--state-dir`, and `run --query ... --mode sequential` or `resume`.

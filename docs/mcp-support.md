@@ -234,7 +234,7 @@ independently provisioned environment in both paths.
 
 ### Protected runtime compatibility
 
-OpenShell 0.1.4's syscall broker reads workload memory to inspect pointer-bearing
+OpenShell's syscall broker (v0.1.4 through at least v0.1.12) reads workload memory to inspect pointer-bearing
 system calls. The current agent protects its signing key with
 `PR_SET_DUMPABLE=0`, which blocks that read. On this combination, the sandbox
 listener can fail at Unix-socket `bind` with `PermissionError`, even when SSH

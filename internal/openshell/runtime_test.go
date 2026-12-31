@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -49,22 +50,85 @@ func TestFixedReleaseUsesComponentChecksumManifests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(compat.GatewayChecksumsURL, "/v0.1.4/openshell-gateway-checksums-sha256.txt") || !strings.HasSuffix(compat.SandboxChecksumsURL, "/v0.1.4/openshell-sandbox-checksums-sha256.txt") {
+	if !strings.HasSuffix(compat.GatewayChecksumsURL, "/v0.1.12/openshell-gateway-checksums-sha256.txt") || !strings.HasSuffix(compat.SandboxChecksumsURL, "/v0.1.12/openshell-sandbox-checksums-sha256.txt") {
 		t.Fatalf("unexpected checksum URLs: gateway=%q sandbox=%q", compat.GatewayChecksumsURL, compat.SandboxChecksumsURL)
 	}
-	gatewayManifest := []byte("b7760cb752a4363c2f21d32298dd0c683dc438f6edfd16c2e4242bc0baefbb7c  openshell-gateway-x86_64-unknown-linux-gnu.tar.gz\n22b7781249e3487085694d0f0f3797a0e549018b81144cd24b2f1118c730d1c7  openshell-gateway-aarch64-unknown-linux-gnu.tar.gz\nde8f90db9dd0d3b47855b2b6d2542660730917bd1249e53140300990a8690b94  openshell-gateway-aarch64-apple-darwin.tar.gz\n")
-	sandboxManifest := []byte("559b8aaad3a8eeab45c511e7de531d9baa98a311282dcb0c2c5f38cc2d4ca355  openshell-sandbox-x86_64-unknown-linux-musl.tar.gz\n5e5d758d53c6abc6d7a936be907dafa9dfce10423289536f39b50abe294dfafd  openshell-sandbox-aarch64-unknown-linux-musl.tar.gz\n")
-	for platform, want := range map[string]string{"linux-amd64": "b7760cb752a4363c2f21d32298dd0c683dc438f6edfd16c2e4242bc0baefbb7c", "linux-arm64": "22b7781249e3487085694d0f0f3797a0e549018b81144cd24b2f1118c730d1c7", "darwin-arm64": "de8f90db9dd0d3b47855b2b6d2542660730917bd1249e53140300990a8690b94"} {
+	if !strings.HasSuffix(compat.ChecksumsURL, "/v0.1.12/openshell-checksums-sha256.txt") {
+		t.Fatalf("unexpected CLI and driver checksum URL: %q", compat.ChecksumsURL)
+	}
+	gatewayManifest := []byte("7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5  openshell-gateway-x86_64-unknown-linux-gnu.tar.gz\nbff0f1361bcf15a30f87785aff6ae8882ed9a087662b0a57edb7fd008fdc1599  openshell-gateway-aarch64-unknown-linux-gnu.tar.gz\n5b38d9f77a8ed0eee448dea8d2266dae0f4bbc880f6769e7604bf595c93ef6cc  openshell-gateway-aarch64-apple-darwin.tar.gz\n")
+	sandboxManifest := []byte("7e6c96f67a13edbbc6f2c7e15ba449301e8279757e22c9c0bc8c94735d3a994e  openshell-sandbox-x86_64-unknown-linux-musl.tar.gz\n07843e91676a078374b538fea167e7b2617215a7fb13426b10b3329718d43314  openshell-sandbox-aarch64-unknown-linux-musl.tar.gz\n")
+	driverManifest := []byte("ac78851c1913aebde0fa952266f8cdd77515b67941ed3abaa165e81fd4733efc  openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz\n4e9e7d5cf543296038d632f5d9b785417246a631b7d93c766fc61215632632de  openshell-driver-docker-aarch64-unknown-linux-gnu.tar.gz\n30d916b71fd0aac722815693044cd97f6a4ed624d4dd8e75bc9c26d401ea5ca7  openshell-driver-docker-aarch64-apple-darwin.tar.gz\n")
+	for platform, want := range map[string]string{"linux-amd64": "7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5", "linux-arm64": "bff0f1361bcf15a30f87785aff6ae8882ed9a087662b0a57edb7fd008fdc1599", "darwin-arm64": "5b38d9f77a8ed0eee448dea8d2266dae0f4bbc880f6769e7604bf595c93ef6cc"} {
 		got, err := checksumForFilename(gatewayManifest, compat.GatewayAssets[platform].Filename)
 		if err != nil || got != want {
 			t.Fatalf("gateway checksum %s = %q, %v; want %q", platform, got, err, want)
 		}
 	}
-	for platform, want := range map[string]string{"linux-amd64": "559b8aaad3a8eeab45c511e7de531d9baa98a311282dcb0c2c5f38cc2d4ca355", "linux-arm64": "5e5d758d53c6abc6d7a936be907dafa9dfce10423289536f39b50abe294dfafd"} {
+	for platform, want := range map[string]string{"linux-amd64": "7e6c96f67a13edbbc6f2c7e15ba449301e8279757e22c9c0bc8c94735d3a994e", "linux-arm64": "07843e91676a078374b538fea167e7b2617215a7fb13426b10b3329718d43314"} {
 		got, err := checksumForFilename(sandboxManifest, compat.SandboxAssets[platform].Filename)
 		if err != nil || got != want {
 			t.Fatalf("sandbox checksum %s = %q, %v; want %q", platform, got, err, want)
 		}
+	}
+	for platform, want := range map[string]string{"linux-amd64": "ac78851c1913aebde0fa952266f8cdd77515b67941ed3abaa165e81fd4733efc", "linux-arm64": "4e9e7d5cf543296038d632f5d9b785417246a631b7d93c766fc61215632632de", "darwin-arm64": "30d916b71fd0aac722815693044cd97f6a4ed624d4dd8e75bc9c26d401ea5ca7"} {
+		got, err := checksumForFilename(driverManifest, compat.DriverAssets[platform].Filename)
+		if err != nil || got != want {
+			t.Fatalf("driver checksum %s = %q, %v; want %q", platform, got, err, want)
+		}
+	}
+}
+
+func TestCompatibilityRejectsForeignReleaseURLsAndMissingDriverAssets(t *testing.T) {
+	original := compatibilityJSON
+	t.Cleanup(func() { compatibilityJSON = original })
+	tests := []struct {
+		name string
+		edit func(string) string
+		want string
+	}{
+		{
+			name: "redirected asset URL",
+			edit: func(data string) string {
+				return strings.Replace(data, "https://github.com/ai-openshell/openshell/releases/download/v0.1.12/openshell-aarch64-apple-darwin.tar.gz", "https://github.com/NVIDIA/OpenShell/releases/download/v0.1.12/openshell-aarch64-apple-darwin.tar.gz", 1)
+			},
+			want: "CLI assets: invalid asset for darwin-arm64",
+		},
+		{
+			name: "foreign checksum manifest",
+			edit: func(data string) string {
+				return strings.Replace(data, "https://github.com/ai-openshell/openshell/releases/download/v0.1.12/openshell-gateway-checksums-sha256.txt", "https://example.com/openshell-gateway-checksums-sha256.txt", 1)
+			},
+			want: "outside the v0.1.12 release",
+		},
+		{
+			name: "missing driver assets",
+			edit: func(data string) string {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(data), &fields); err != nil {
+					t.Fatal(err)
+				}
+				delete(fields, "driver_assets")
+				edited, err := json.Marshal(fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(edited)
+			},
+			want: "driver assets: want exactly 3 platform assets",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			edited := tc.edit(string(original))
+			if edited == string(original) {
+				t.Fatal("test edit did not change the embedded manifest")
+			}
+			compatibilityJSON = []byte(edited)
+			if _, err := loadCompatibility(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadCompatibility() error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -219,7 +283,7 @@ func TestEnsureBinaryPreservesCacheWhenVersionProbeTimesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "openshell")
-	contents := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then sleep 1; echo 'openshell 0.1.4'; fi\n"
+	contents := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then sleep 1; echo 'openshell 0.1.12'; fi\n"
 	if err := os.WriteFile(path, []byte(contents), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +541,7 @@ func makeArchive(t *testing.T, name, contents string) []byte {
 }
 
 func versionedScript(body string) string {
-	return "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'openshell 0.1.4'; exit 0; fi\n" + body + "\n"
+	return "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'openshell 0.1.12'; exit 0; fi\n" + body + "\n"
 }
 
 func TestDeletionPollingCapturesOutput(t *testing.T) {

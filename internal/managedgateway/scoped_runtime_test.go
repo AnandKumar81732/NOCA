@@ -180,6 +180,21 @@ func TestScopedRuntimeConsumesMatchingInlineScope(t *testing.T) {
 	}
 }
 
+func TestScopedRuntimeConsumesMatchingScopeAliases(t *testing.T) {
+	base := &recordingCommandRuntime{}
+	runtime, err := NewScopedRuntime(base, Manifest{Name: "noca-owned", Endpoint: "https://127.0.0.1:18080"}, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Run(t.Context(), "--gw", "noca-owned", "--gateway-endpoint", "https://127.0.0.1:18080", "--ws=default", "sandbox", "list"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--gateway", "noca-owned", "--gateway-endpoint", "https://127.0.0.1:18080", "--workspace", "default", "sandbox", "list"}
+	if !reflect.DeepEqual(base.calls[0], want) {
+		t.Fatalf("call = %#v, want %#v", base.calls[0], want)
+	}
+}
+
 func TestScopedRuntimeRejectsConflictingOrIncompleteScope(t *testing.T) {
 	tests := []struct {
 		name string
@@ -190,6 +205,10 @@ func TestScopedRuntimeRejectsConflictingOrIncompleteScope(t *testing.T) {
 		{name: "empty inline", args: []string{"--gateway=", "status"}, want: "requires a non-empty value"},
 		{name: "external", args: []string{"--gateway", "external", "--gateway-endpoint", "https://external", "status"}, want: "conflicts with the managed manifest"},
 		{name: "workspace", args: []string{"--workspace", "other", "sandbox", "list"}, want: "conflicts with the managed sandbox record"},
+		{name: "short gateway alias", args: []string{"-g", "external", "--gateway-endpoint", "https://external", "status"}, want: "conflicts with the managed manifest"},
+		{name: "gw alias", args: []string{"--gw", "external", "--gateway-endpoint", "https://external", "status"}, want: "conflicts with the managed manifest"},
+		{name: "inline gw alias", args: []string{"--gw=external", "--gateway-endpoint=https://external", "status"}, want: "conflicts with the managed manifest"},
+		{name: "ws alias", args: []string{"--ws", "other", "sandbox", "list"}, want: "conflicts with the managed sandbox record"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

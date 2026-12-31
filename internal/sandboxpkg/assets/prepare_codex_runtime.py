@@ -5,7 +5,7 @@
 
 The runner already tracks descendants with psutil process identities. Retain
 that cleanup and signal the asyncio-owned parent directly instead of using a
-process-group signal, which OpenShell v0.1.4 denies even after the parent exits.
+process-group signal, which OpenShell denies even after the parent exits.
 Fail the build if the expected source contract changes.
 """
 

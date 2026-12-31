@@ -150,7 +150,7 @@ noca sandbox destroy abc123
 
 ### OpenShell Gateway Lifecycle
 
-NOCA supports exactly OpenShell `v0.1.4`. Docker must be running before the gateway or a sandbox is started. When using Colima, export its absolute Unix socket and verify the daemon first:
+NOCA supports exactly OpenShell `v0.1.12`. Docker must be running before the gateway or a sandbox is started. When using Colima, export its absolute Unix socket and verify the daemon first:
 
 ```bash
 colima start
@@ -174,7 +174,9 @@ Before starting, stopping, or destroying the gateway, NOCA inspects the exact se
 
 The gateway uses TLS and mTLS user authentication for CLI RPCs. OpenShell issues and manages sandbox bearer tokens; user private keys are never mounted into workloads. Protected RPCs reject unauthenticated callers. Gateway JWT keys stay in owner-only files and use OpenShell's session defaults. On macOS, gateway provisioning discovers the native host address from Docker's host network using a pinned, disposable BusyBox DNS probe. The numeric callback address is recorded in the manifest and certificate SANs. Native Linux uses loopback. The CLI registration remains loopback HTTPS.
 
-The CLI and gateway release archives are downloaded from the fixed NVIDIA `v0.1.4` release. Each archive is checked against its matching official SHA-256 manifest. If a compatible external executable reports exactly `0.1.4`, NOCA atomically symlinks it into its own cache and never modifies the external target. Binary reuse does not transfer gateway ownership.
+The CLI, gateway, and Docker compute driver release archives are downloaded from the fixed ai-openshell/openshell `v0.1.12` release. Each archive is checked against its matching official SHA-256 manifest. If a compatible external CLI or gateway executable reports exactly `0.1.12`, NOCA atomically symlinks it into its own cache and never modifies the external target. The driver is always resolved from the cache, and the gateway launches it from that directory. Binary reuse does not transfer gateway ownership.
+
+A gateway created for another OpenShell release is not migrated. Commands against it fail without changing state and name both versions. Before upgrading NOCA, run `noca gateway destroy --yes` with the release that created the gateway (NOCA v0.0.2 or earlier for OpenShell v0.1.4), then run `noca gateway start` with the new release and recreate the sandboxes.
 
 ```bash
 # Restore/select the exact gateway recorded in the managed manifest.
@@ -189,7 +191,7 @@ noca gateway destroy
 noca gateway destroy --yes
 ```
 
-After confirmation, destroy durably records `destroying` and advances through `sandboxes`, `service`, `registration`, and `state` stages. Sandbox creation shares the gateway mutation lock, so a NOCA create either commits before destroy inventories it or waits until destruction finishes and then fails against the removed manifest. Destroy starts a stopped managed gateway if necessary, repeatedly inventories and deletes every sandbox it hosts across all workspaces until the inventory is empty, clears the local sandbox registry, removes the exact recorded service and registration, and deletes the managed gateway data directory. Before deleting that directory, it publishes a generic operation-journal record keyed by the canonical gateway-root hash; the record is cleared only after directory deletion succeeds. Every stage is retryable; rerunning destroy resumes without asking for confirmation again, including when only the operation record survives. Registration name or endpoint drift aborts the operation, and a resumed destroy never recreates a registration that was already removed. The pinned `v0.1.4` binary cache is retained.
+After confirmation, destroy durably records `destroying` and advances through `sandboxes`, `service`, `registration`, and `state` stages. Sandbox creation shares the gateway mutation lock, so a NOCA create either commits before destroy inventories it or waits until destruction finishes and then fails against the removed manifest. Destroy starts a stopped managed gateway if necessary, repeatedly inventories and deletes every sandbox it hosts across all workspaces until the inventory is empty, clears the local sandbox registry, removes the exact recorded service and registration, and deletes the managed gateway data directory. Before deleting that directory, it publishes a generic operation-journal record keyed by the canonical gateway-root hash; the record is cleared only after directory deletion succeeds. Every stage is retryable; rerunning destroy resumes without asking for confirmation again, including when only the operation record survives. Registration name or endpoint drift aborts the operation, and a resumed destroy never recreates a registration that was already removed. The pinned `v0.1.12` binary cache is retained.
 
 Initial gateway provisioning renders and hashes its deterministic config, environment, and service definition before publishing a create-only `provisioning` manifest as the first durable managed-state file. Artifact writes then become idempotent: a restart recreates missing files from the recorded plan, accepts exact matches, and refuses unexpected content without overwriting it. Once provisioning is complete, normal lifecycle states require every recorded artifact to exist and match its hash.
 
@@ -205,10 +207,11 @@ The OpenShell state layout is:
 ├── sandboxes.yaml
 └── openshell/
     ├── .mutation.lock
-    ├── v0.1.4/
+    ├── v0.1.12/
     │   ├── <host-platform>/
     │   │   ├── openshell
     │   │   └── openshell-gateway
+    │   ├── drivers/<host-platform>/openshell-driver-docker
     │   └── supervisor/<docker-linux-arch>/openshell-sandbox
     └── gateway/
         ├── manifest.yaml
@@ -221,7 +224,7 @@ The OpenShell state layout is:
         └── service/
 ```
 
-`manifest.yaml` schema 1 records the canonical database path, the full gateway-root hash, the derived service identity, and the service-definition hash. Destroying the managed gateway retains `v0.1.4/` so verified binaries can be reused.
+`manifest.yaml` schema 1 records the canonical database path, the full gateway-root hash, the derived service identity, and the service-definition hash. Destroying the managed gateway retains `v0.1.12/` so verified binaries can be reused.
 
 The opt-in persistence canary uses a temporary `HOME`, requires a running Docker daemon plus a signed ECR image under the local tag `noca-agent:latest`, and waits beyond OpenShell's 300-second orphan grace period. See [live-test prerequisites](../../live_tests/README.md#gateway-persistence-canary) for the image, signature, and credential setup:
 
@@ -238,7 +241,7 @@ It records the sandbox object and Docker container identities, stops and restart
 Configure a model provider available to your account. The NVIDIA example sets the API endpoint explicitly; use the endpoint for your own account. Replace model and function placeholders before running the commands; choose a vision-capable model for screenshot requests. Steps must be followed in this order:
 
 ```bash
-# 1. Start the managed OpenShell v0.1.4 gateway
+# 1. Start the managed OpenShell v0.1.12 gateway
 noca gateway start
 noca gateway status  # wait until "Connected"
 
@@ -962,7 +965,7 @@ For dashboard-capable VMs, NOCA provisions a per-VM VNC password and stores it i
 ## Requirements
 
 - Docker Engine, Docker Desktop, or Colima with a reachable absolute Unix `DOCKER_HOST`
-- Network access to the pinned NVIDIA OpenShell `v0.1.4` release when no exact local installation is reusable
+- Network access to the pinned OpenShell `v0.1.12` release on GitHub and its supervisor image on `quay.io`
 - Network access to sandbox environments
 - SSH access to target VMs (BYOVM mode only)
 

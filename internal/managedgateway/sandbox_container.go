@@ -20,6 +20,8 @@ func FindSandboxContainer(ctx context.Context, dockerHost, instance, gateway, wo
 		"--filter", "label=openshell.ai/sandbox-id="+instance,
 		"--filter", "label=openshell.ai/sandbox-namespace="+gateway,
 		"--filter", "label=openshell.ai/sandbox-workspace="+workspace,
+		// Excludes the sandbox's supervisor companion container.
+		"--filter", "label=openshell.ai/isolation-role=sandbox",
 		"--format", "{{.ID}}").Output()
 	ids := strings.Fields(string(output))
 	if err != nil {

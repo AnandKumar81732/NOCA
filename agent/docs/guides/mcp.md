@@ -275,7 +275,7 @@ Limits to be aware of:
   are outside this boundary.
 - Python's network calls go through the helper. Native libraries that make their own
   socket calls need separate integration, and direct socket probes from the protected
-  process fail under OpenShell 0.1.4.
+  process fail under OpenShell v0.1.12.
 
 ## Try it
 

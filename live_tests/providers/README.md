@@ -51,7 +51,7 @@ Unrelated files, VM registrations, credentials, and caches are not copied or
 replaced. Existing directory permissions are left unchanged.
 
 The runner stops its router and uses managed gateway destruction to wait for owned
-sandbox cleanup. OpenShell v0.1.4 owns its Docker networking; this runner does not
+sandbox cleanup. OpenShell owns its Docker networking; this runner does not
 remove or prune Docker networks. Upload fixtures and the scorer use the writable
 `/sandbox/workspace` directory.
 

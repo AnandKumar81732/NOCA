@@ -15,9 +15,9 @@ The managed task-execution path is `noca task start <target> --task-id <id> [--q
 
 The `architecture.svg` diagram shows the implemented command, sandbox, VM-service, and inference paths. Task control uses scoped OpenShell execution and persisted agent state.
 
-### OpenShell v0.1.4 gateway boundary
+### OpenShell v0.1.12 gateway boundary
 
-NOCA provisions and manages exactly one OpenShell `v0.1.4` gateway and uses the default workspace for sandbox creation. Its manifest accepts only `ownership: owned` and binds all gateway and sandbox operations to the recorded name and endpoint, independent of OpenShell's externally selected registration. The isolated launchd or systemd user service uses a persisted Unix `DOCKER_HOST`, TLS and mTLS user RPC authorization and OpenShell-managed sandbox bearer tokens, file-backed gateway JWT signing keys, and the digest-pinned supervisor image.
+NOCA provisions and manages exactly one OpenShell `v0.1.12` gateway and uses the default workspace for sandbox creation. Its manifest accepts only `ownership: owned` and binds all gateway and sandbox operations to the recorded name and endpoint, independent of OpenShell's externally selected registration. The isolated launchd or systemd user service uses a persisted Unix `DOCKER_HOST`, TLS and mTLS user RPC authorization and OpenShell-managed sandbox bearer tokens, file-backed gateway JWT signing keys, and the digest-pinned supervisor image. The gateway runs the Docker compute driver as a subprocess from NOCA's versioned cache; each sandbox has a workload container and a supervisor companion container.
 
 The service identity is deterministically derived from the canonical managed gateway directory. Manifest schema 1 records that directory's full hash, the canonical SQLite database path, and the exact service-definition hash. Lifecycle commands reconcile the real service, process, listener, and database holders under one mutation lock. They accept ownership only after exact executable, UID, configuration, database, port, and root checks; foreign or ambiguous processes fail closed. A stopped state is written only after the service, PID, listener, and database handle have all disappeared.
 

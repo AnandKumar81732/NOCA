@@ -3,7 +3,7 @@ title: Gateway
 description: Operate the managed OpenShell service that creates and controls agent sandboxes.
 ---
 
-The gateway manages OpenShell sandboxes and execution transport. NOCA owns one gateway per operator state directory, using pinned OpenShell **v0.1.4**. The service runs under systemd's user manager on Linux or the logged-in user's launchd domain on macOS. The inference router and target controllers have separate lifecycles.
+The gateway manages OpenShell sandboxes and execution transport. NOCA owns one gateway per operator state directory, using pinned OpenShell **v0.1.12**. The service runs under systemd's user manager on Linux or the logged-in user's launchd domain on macOS. The inference router and target controllers have separate lifecycles.
 
 ## Prerequisites
 
@@ -84,3 +84,7 @@ noca gateway destroy
 The command requests confirmation; `--yes` supplies it for noninteractive use. Destruction inventories every workspace, deletes **every sandbox hosted by this gateway**, clears the local sandbox registry, and removes the managed service, registration, and gateway state. The versioned OpenShell cache remains.
 
 This is broader than deleting one sandbox. Save required task artifacts first. Target machines and the independently managed inference router are separate resources; use their own lifecycle commands to remove or stop them.
+
+## Upgrade to a new OpenShell pin
+
+A gateway is not migrated between OpenShell releases. When a NOCA release pins a different OpenShell version, every gateway and sandbox command fails against the existing gateway, names both versions, and changes nothing. Before upgrading NOCA, save required task artifacts and run `noca gateway destroy --yes` with the NOCA release that created the gateway; NOCA v0.0.2 and earlier use OpenShell v0.1.4. Then run `noca gateway start` with the new release and recreate the sandboxes. The old versioned cache, such as `~/.noca/openshell/v0.1.4/`, remains and can be deleted manually.

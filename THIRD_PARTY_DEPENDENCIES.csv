@@ -92,7 +92,7 @@ vim,Unpinned,Vim License
 wget,Unpinned,GPL-3.0-or-later
 httpx,Unpinned,BSD-3-Clause
 websockets,Unpinned,BSD-3-Clause
-NVIDIA OpenShell,0.1.4,Apache-2.0
+NVIDIA OpenShell,0.1.12,Apache-2.0
 Docker CLI/Engine or compatible implementation,Unpinned,Apache-2.0 for OSS Docker CLI/Moby engine
 Canonical Multipass,Unpinned,GPL-3.0
 lsof,Unpinned,lsof License
