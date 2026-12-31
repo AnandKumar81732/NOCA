@@ -546,7 +546,7 @@ The test then performs and asserts the following full sequence:
 12. Fetches the live object directly through the explicit managed scope and verifies name, object ID, workspace, phase, and both ownership labels.
 13. Exercises record-scoped status/info, parser enable/disable, MCP synchronization, and task listing, checking the decoy remains active.
 14. Optionally writes a known sandbox log line and opens/quits the interactive managed log viewer under hostile environment scope.
-15. Replaces the router config temporarily with a free loopback port, one local provider, and one route alias.
+15. Replaces the router config temporarily with the fixed loopback listen address `127.0.0.1:8090`, one local provider, and one route alias.
 16. Starts the router through the scoped command, polls until healthy, verifies listen address/provider/route counts and the HTTP health endpoint, then repairs router policy and probes the fixed HTTP endpoint from the sandbox.
 17. Re-checks that the decoy is still active and the manifest-recorded CLI hash still matches.
 18. Creates a second sandbox, confirms two exist, individually destroys the second through its record scope, and confirms only the first remains.

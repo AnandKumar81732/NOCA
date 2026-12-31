@@ -374,7 +374,7 @@ fi
 log "Create a deterministic temporary router configuration"
 mkdir -p "${NOCA_DIR}"
 cat >"${ROUTER_CONFIG}" <<EOF_ROUTER
-listen: ":${ROUTER_PORT}"
+listen: "127.0.0.1:${ROUTER_PORT}"
 public_url: "http://host.openshell.internal:${ROUTER_PORT}/v1"
 routes: {}
 providers: {}
@@ -399,7 +399,7 @@ for ((attempt = 1; attempt <= 30; attempt++)); do
     fi
     sleep 0.5
 done
-jq -e --arg listen ":${ROUTER_PORT}" '.healthy == true and .listen == $listen and .routes == 1 and .providers == 1' \
+jq -e --arg listen "127.0.0.1:${ROUTER_PORT}" '.healthy == true and .listen == $listen and .routes == 1 and .providers == 1' \
     "${TMP_ROOT}/router-status.json" >/dev/null || die "router did not become healthy"
 curl -fsS "http://127.0.0.1:${ROUTER_PORT}/health" >"${TMP_ROOT}/router-health.json"
 jq -e '.routes == 1' "${TMP_ROOT}/router-health.json" >/dev/null || die "router health failed"
