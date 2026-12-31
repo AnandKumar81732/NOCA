@@ -1834,7 +1834,7 @@ func gatewayReadCommandFixture(command string, args []string) ([]byte, bool) {
 		return nil, true
 	}
 	if command == "docker" && len(args) > 0 && args[0] == "run" {
-		return []byte("Name: host.docker.internal\nAddress: 192.168.5.2\n"), true
+		return []byte(landlockProbeOutput + "Name: host.docker.internal\nAddress: 192.168.5.2\n"), true
 	}
 	return nil, false
 }
@@ -1857,22 +1857,25 @@ func TestGatewayCallbackDiscoveryUsesSelectedDockerDaemon(t *testing.T) {
 			t.Fatalf("wrong Docker scope: %s %v", name, env)
 		}
 		joined := strings.Join(args, " ")
-		for _, want := range []string{"--network host", "--read-only", "--cap-drop ALL", dockerDNSProbeImage, "nslookup -type=A host.docker.internal"} {
+		for _, want := range []string{"--network host", "--read-only", "--cap-drop ALL", dockerProbeImage, "nslookup -type=A host.docker.internal"} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("missing %q in %s", want, joined)
 			}
 		}
-		return []byte("Name: host.docker.internal\nAddress: 192.168.5.2"), nil
+		return []byte(landlockProbeOutput + "Name: host.docker.internal\nAddress: 192.168.5.2"), nil
 	}}
-	if got, err := m.gatewayCallbackHost(t.Context(), "unix:///tmp/selected.sock"); err != nil || got != "192.168.5.2" {
+	if got, err := m.probeDockerEngine(t.Context(), "unix:///tmp/selected.sock"); err != nil || got != "192.168.5.2" {
 		t.Fatalf("callback = %q, %v", got, err)
 	}
 	m.GOOS = "linux"
-	m.RunCommand = func(context.Context, string, []string, []string) ([]byte, error) {
-		t.Fatal("native Linux must not need DNS probe")
-		return nil, nil
+	m.RunCommand = func(_ context.Context, _ string, args, _ []string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "nslookup") || !strings.Contains(joined, "--network none") {
+			t.Fatalf("native Linux must not need DNS probe: %s", joined)
+		}
+		return []byte(landlockProbeOutput), nil
 	}
-	if got, err := m.gatewayCallbackHost(t.Context(), "unix:///tmp/selected.sock"); err != nil || got != "127.0.0.1" {
+	if got, err := m.probeDockerEngine(t.Context(), "unix:///tmp/selected.sock"); err != nil || got != "127.0.0.1" {
 		t.Fatalf("Linux callback = %q, %v", got, err)
 	}
 }

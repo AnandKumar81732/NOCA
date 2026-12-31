@@ -7,7 +7,7 @@ The gateway manages OpenShell sandboxes and execution transport. NOCA owns one g
 
 ## Prerequisites
 
-Use a supported operator host, a working user service manager, and a Docker engine running Linux containers. Docker commands must succeed as the operator user. The gateway accepts an absolute Unix Docker endpoint: `DOCKER_HOST` when set, otherwise `unix:///var/run/docker.sock`. Selecting a Docker context alone does not change that default.
+Use a supported operator host, a working user service manager, and a Docker engine running Linux containers on a kernel with Landlock enabled; see [Docker socket](/docs/quickstart/requirements#docker-socket). Docker Desktop for macOS does not provide Landlock; use Colima. Docker commands must succeed as the operator user. The gateway accepts an absolute Unix Docker endpoint: `DOCKER_HOST` when set, otherwise `unix:///var/run/docker.sock`. Selecting a Docker context alone does not change that default.
 
 For Colima's default profile, configure the socket before starting the gateway:
 

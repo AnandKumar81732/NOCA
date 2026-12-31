@@ -150,7 +150,7 @@ noca sandbox destroy abc123
 
 ### OpenShell Gateway Lifecycle
 
-NOCA supports exactly OpenShell `v0.1.4`. Docker must be running before the gateway or a sandbox is started. When using Colima, export its absolute Unix socket and verify the daemon first:
+NOCA supports exactly OpenShell `v0.1.4`. Docker must be running before the gateway or a sandbox is started, and its Linux kernel must enable Landlock, which OpenShell uses to confine sandboxes. On macOS, use Colima; Docker Desktop's VM lacks Landlock, and `gateway start` rejects its socket before creating any gateway state. When using Colima, export its absolute Unix socket and verify the daemon first:
 
 ```bash
 colima start
@@ -172,7 +172,7 @@ The manifest records durable operation intent with `provisioning`, `starting`, `
 
 Before starting, stopping, or destroying the gateway, NOCA inspects the exact service and every process holding `gateway/data/openshell.db`. A process is considered managed only when its user, executable, configuration, database, port, and managed root all match. Unknown or ambiguous database users fail closed and are reported; NOCA never kills them. `gateway stop` waits for the service, PID, listener, and database handle to disappear before recording `stopped`, so repeated stop is a true inactive no-op and a stale live process cannot be hidden by manifest state.
 
-The gateway uses TLS and mTLS user authentication for CLI RPCs. OpenShell issues and manages sandbox bearer tokens; user private keys are never mounted into workloads. Protected RPCs reject unauthenticated callers. Gateway JWT keys stay in owner-only files and use OpenShell's session defaults. On macOS, gateway provisioning discovers the native host address from Docker's host network using a pinned, disposable BusyBox DNS probe. The numeric callback address is recorded in the manifest and certificate SANs. Native Linux uses loopback. The CLI registration remains loopback HTTPS.
+The gateway uses TLS and mTLS user authentication for CLI RPCs. OpenShell issues and manages sandbox bearer tokens; user private keys are never mounted into workloads. Protected RPCs reject unauthenticated callers. Gateway JWT keys stay in owner-only files and use OpenShell's session defaults. Gateway provisioning runs a pinned, disposable BusyBox probe on the selected engine that reads the kernel release and its active LSM list through a read-only securityfs mount; on macOS the same probe discovers the native host address from Docker's host network. The numeric callback address is recorded in the manifest and certificate SANs. Native Linux uses loopback. The CLI registration remains loopback HTTPS.
 
 The CLI and gateway release archives are downloaded from the fixed NVIDIA `v0.1.4` release. Each archive is checked against its matching official SHA-256 manifest. If a compatible external executable reports exactly `0.1.4`, NOCA atomically symlinks it into its own cache and never modifies the external target. Binary reuse does not transfer gateway ownership.
 
@@ -961,7 +961,7 @@ A VM can be linked to only one sandbox at a time. If it is already in use, unlin
 For dashboard-capable VMs, NOCA provisions a per-VM VNC password and stores it in `~/.noca/credentials.json`. The raw VNC service listens on the VM network interface. Multipass noVNC browser access is intended to go through the localhost tunnel; BYOVM noVNC access may use the VM-hosted URL directly when the network permits it.
 ## Requirements
 
-- Docker Engine, Docker Desktop, or Colima with a reachable absolute Unix `DOCKER_HOST`
+- Docker Engine or Colima with a reachable absolute Unix `DOCKER_HOST`, running a Linux kernel with Landlock ABI v3 or newer (Linux 6.2+ with `landlock` in the active LSM list). Docker Desktop for macOS does not provide Landlock and is not supported for sandboxes.
 - Network access to the pinned NVIDIA OpenShell `v0.1.4` release when no exact local installation is reusable
 - Network access to sandbox environments
 - SSH access to target VMs (BYOVM mode only)

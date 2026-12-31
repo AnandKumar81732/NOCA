@@ -686,14 +686,6 @@ func randomSuffix() (string, error) {
 
 func (m *Manager) NewOwned(ctx context.Context, rt Runtime) (Manifest, error) {
 	m.defaults()
-	cli, err := rt.EnsureBinary(ctx)
-	if err != nil {
-		return Manifest{}, err
-	}
-	gateway, err := rt.EnsureGatewayBinary(ctx)
-	if err != nil {
-		return Manifest{}, err
-	}
 	dockerHost, err := DockerHost()
 	if err != nil {
 		return Manifest{}, err
@@ -703,6 +695,18 @@ func (m *Manager) NewOwned(ctx context.Context, rt Runtime) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("docker daemon is not reachable at %s: %w", dockerHost, err)
 	}
 	arch := strings.TrimSpace(string(out))
+	callbackHost, err := m.probeDockerEngine(ctx, dockerHost)
+	if err != nil {
+		return Manifest{}, err
+	}
+	cli, err := rt.EnsureBinary(ctx)
+	if err != nil {
+		return Manifest{}, err
+	}
+	gateway, err := rt.EnsureGatewayBinary(ctx)
+	if err != nil {
+		return Manifest{}, err
+	}
 	supervisor, err := rt.EnsureSandboxBinary(ctx, arch)
 	if err != nil {
 		return Manifest{}, err
@@ -716,10 +720,6 @@ func (m *Manager) NewOwned(ctx context.Context, rt Runtime) (Manifest, error) {
 		return Manifest{}, err
 	}
 	root, err := canonicalGatewayRoot(true)
-	if err != nil {
-		return Manifest{}, err
-	}
-	callbackHost, err := m.gatewayCallbackHost(ctx, dockerHost)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -1858,25 +1858,44 @@ func (m *Manager) prepareGatewayStart(ctx context.Context, v *Manifest) error {
 // Docker's v0.1 supervisor uses host networking. On macOS this is the Linux
 // VM's host, so loopback does not reach the native gateway. A numeric endpoint
 // also lets the driver supply host.openshell.internal to workload networking.
-// dockerDNSProbeImage is the official BusyBox 1.38.0-glibc multiarch index.
-// The disposable probe has no mounts, credentials, capabilities, or writable root.
-const dockerDNSProbeImage = "docker.io/library/busybox@sha256:99813cb178ace2cd9c6c53ee3bddef5d2f5708aa438335111d7a9e3c5e1aaebe"
+// dockerProbeImage is the official BusyBox 1.38.0-glibc multiarch index.
+// The disposable probe has no credentials, capabilities, or writable root; its
+// only mount is the engine kernel's securityfs, read-only.
+const dockerProbeImage = "docker.io/library/busybox@sha256:99813cb178ace2cd9c6c53ee3bddef5d2f5708aa438335111d7a9e3c5e1aaebe"
 
-func (m *Manager) gatewayCallbackHost(ctx context.Context, dockerHost string) (string, error) {
-	if m.GOOS != "darwin" {
-		return "127.0.0.1", nil
-	}
+// probeDockerEngine runs one disposable container on the selected engine. It
+// rejects engines whose kernel cannot provide the Landlock sandboxing that
+// OpenShell requires and returns the gateway callback host.
+func (m *Manager) probeDockerEngine(ctx context.Context, dockerHost string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	out, err := m.RunCommand(ctx, "docker", []string{
-		"run", "--rm", "--network", "host", "--read-only", "--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges", "--user", "65534:65534",
-		dockerDNSProbeImage, "nslookup", "-type=A", "host.docker.internal",
-	}, []string{"DOCKER_HOST=" + dockerHost})
+	callback := m.GOOS == "darwin"
+	out, err := m.RunCommand(ctx, "docker", dockerProbeArgs(callback), []string{"DOCKER_HOST=" + dockerHost})
+	if landlockErr := checkDockerLandlock(dockerHost, string(out)); landlockErr != nil {
+		return "", landlockErr
+	}
+	if !callback {
+		// Native Linux needs no callback lookup, so an unavailable probe
+		// image or securityfs mount must not block provisioning.
+		return "127.0.0.1", nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("resolve native host from Docker network: %w", err)
 	}
 	return parseDockerHostLookup(string(out))
+}
+
+func dockerProbeArgs(callback bool) []string {
+	network, script := "none", dockerLandlockProbeScript
+	if callback {
+		network, script = "host", dockerLandlockProbeScript+"; exec nslookup -type=A host.docker.internal"
+	}
+	return []string{
+		"run", "--rm", "--network", network, "--read-only", "--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges", "--user", "65534:65534",
+		"--mount", "type=bind,src=/sys/kernel/security,dst=" + dockerProbeSecurityDir + ",readonly",
+		dockerProbeImage, "sh", "-c", script,
+	}
 }
 
 func parseDockerHostLookup(output string) (string, error) {
